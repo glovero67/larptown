@@ -302,6 +302,28 @@ impl crate::host::Reuse for Views {
     }
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12; two real shader-visible heaps, no title"]
+fn every_rebound_stride_table_lives_until_the_list_is_released() {
+    let list = crate::host::host().unwrap().new_list().unwrap();
+    let heaps = [crate::descriptor::test_view_heap(), crate::descriptor::test_view_heap()];
+    let mut state = Box::<State>::default();
+    for heap in &heaps {
+        state.set_heaps(&[std::ptr::from_ref(heap.as_ref()).cast()]);
+        let host = heap.host().unwrap();
+        assert_eq!(state.heap_buffers(&list), host.strides_gpu());
+    }
+    for heap in &heaps {
+        assert!(list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
+    }
+    list.close();
+    list.release();
+    for heap in &heaps {
+        assert!(!list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -3416,14 +3438,15 @@ impl State {
             return Some(gpu);
         }
         self.heap_tables[0] = asked;
+        // The sweep is once per list, but every bound table must live until
+        // execution, including a second heap bound after the first sweep.
+        if let Some(buffer) = host.strides_buffer() {
+            list.keep(buffer);
+        }
         // One key per list, as textures have: no title resource is there.
         const ONCE: usize = usize::MAX - 0x5e;
         if !list.first_use(ONCE) {
             return Some(gpu);
-        }
-        // The list may outlive the title's heap object, which owns the table.
-        if let Some(buffer) = host.strides_buffer() {
-            list.keep(buffer);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every

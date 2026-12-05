@@ -1274,21 +1274,33 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KEYDOWN => {
-            // F10 releases mouse capture cleanly; '[' / ']' adjust look sensitivity live while captured.
+            // F10 releases mouse capture cleanly; F5 toggles force on-foot mode,
+            // F6 toggles cursor capture, and '[' / ']' adjust look sensitivity live.
+            let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x79 /* VK_F10 */ {
                 set_capture(hwnd, false);
-            } else if (lparam & (1 << 30)) == 0
-                && CAPTURED.load(Ordering::Relaxed)
+            } else if !is_repeat
                 && !crate::settings::is_open()
+                && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
-                if wparam == 0xDB /* '[' */ {
-                    let next = adjust_sensitivity(1.0 / 1.15);
-                    tracing::info!(sensitivity = next, "mouse sensitivity decreased");
+                if wparam == 0x74 /* VK_F5 */ {
+                    let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
+                    tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
                     return true;
-                } else if wparam == 0xDD /* ']' */ {
-                    let next = adjust_sensitivity(1.15);
-                    tracing::info!(sensitivity = next, "mouse sensitivity increased");
+                } else if wparam == 0x75 /* VK_F6 */ {
+                    let next = !CAPTURED.load(Ordering::Relaxed);
+                    set_capture(hwnd, next);
                     return true;
+                } else if CAPTURED.load(Ordering::Relaxed) {
+                    if wparam == 0xDB /* '[' */ {
+                        let next = adjust_sensitivity(1.0 / 1.15);
+                        tracing::info!(sensitivity = next, "mouse sensitivity decreased");
+                        return true;
+                    } else if wparam == 0xDD /* ']' */ {
+                        let next = adjust_sensitivity(1.15);
+                        tracing::info!(sensitivity = next, "mouse sensitivity increased");
+                        return true;
+                    }
                 }
             }
             false
@@ -1396,13 +1408,22 @@ fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
     }
 }
 
+/// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
+/// (useful in scripted vehicle seats where the game expects normal prompts).
+static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
+
 fn eval_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, driving: bool) -> u32 {
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
+    // At the wheel Shift / Ctrl lean and Space acts as the A handbrake
+    // (GTA VI default) instead of pressing their on-foot bindings.
+    let driving_reserved = |vk: u8| matches!(vk, 0x10 | 0x11 | 0x20 | 0xA0..=0xA3);
     let mut buttons = cfg
         .buttons
         .iter()
-        .filter(|&&(vk, _)| !(driving && lean_key(vk)) && bound_vk_held(keys, mb, vk))
+        .filter(|&&(vk, _)| !(driving && driving_reserved(vk)) && bound_vk_held(keys, mb, vk))
         .fold(0u32, |all, &(_, bit)| all | bit);
+    if driving && key_held(keys, 0x20) {
+        buttons |= A;
+    }
 
     if cfg.focus_vks.iter().copied().any(|vk| bound_vk_held(keys, mb, vk)) {
         buttons |= LEFT_STICK | RIGHT_STICK;
@@ -1423,6 +1444,33 @@ fn eval_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, driving: bool) -> u3
     buttons
 }
 
+fn apply_driving_overrides(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    radial_wheel_active: bool,
+    buttons: &mut u32,
+    left_trigger: &mut f32,
+    right_trigger: &mut f32,
+    left_y: &mut f32,
+) {
+    let on = |vk: u8| -> f32 {
+        if key_held(keys, vk) {
+            1.0
+        } else {
+            0.0
+        }
+    };
+    // Move up / down are gas / brake, Shift / Ctrl lean, Space is A handbrake
+    // (in `eval_buttons`), and LMB fires RB without RMB strobing the LB wheel.
+    *left_trigger = on(cfg.left_trigger_vk).max(on(cfg.move_down));
+    *right_trigger = on(cfg.right_trigger_vk).max(on(cfg.move_up));
+    *left_y = on(0x10) - on(0x11);
+    if !radial_wheel_active && (mb & MB_LEFT) != 0 {
+        *buttons |= RIGHT_SHOULDER;
+    }
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -1440,9 +1488,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         0
     };
 
-    // Keyboard driving (`crate::vehicle`, opt-in): at the wheel Shift / Ctrl
-    // lean (below) instead of pressing what they are bound to.
-    let driving = crate::vehicle::keyboard_driving() && crate::vehicle::seat() == crate::vehicle::Seat::Driver;
+    let driving = !FORCE_ON_FOOT_MODE.load(Ordering::Relaxed)
+        && crate::vehicle::keyboard_driving()
+        && crate::vehicle::seat() == crate::vehicle::Seat::Driver;
     let mut buttons = eval_buttons(&cfg, keys, mb, driving);
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
@@ -1456,20 +1504,16 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut right_trigger = if mb & MB_LEFT != 0 { 1.0 } else { on(cfg.right_trigger_vk) };
     let mut left_y = on(cfg.move_up) - on(cfg.move_down);
     if driving {
-        // Move up / down are gas / brake, Shift / Ctrl lean; the mouse's
-        // right / left buttons are the left / right shoulders (none while
-        // the weapon wheel is open).
-        left_trigger = on(cfg.left_trigger_vk).max(on(cfg.move_down));
-        right_trigger = on(cfg.right_trigger_vk).max(on(cfg.move_up));
-        left_y = on(0x10) - on(0x11);
-        if !crate::mousehook::is_radial_wheel_active() {
-            if mb & MB_RIGHT != 0 {
-                buttons |= LEFT_SHOULDER;
-            }
-            if mb & MB_LEFT != 0 {
-                buttons |= RIGHT_SHOULDER;
-            }
-        }
+        apply_driving_overrides(
+            &cfg,
+            keys,
+            mb,
+            crate::mousehook::is_radial_wheel_active(),
+            &mut buttons,
+            &mut left_trigger,
+            &mut right_trigger,
+            &mut left_y,
+        );
     }
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
@@ -1685,5 +1729,44 @@ mod tests {
         assert_eq!(parse_vk("Mouse5"), Some(0x06));
         assert_eq!(vk_name(0x05), "Mouse4");
         assert_eq!(vk_name(0x06), "Mouse5");
+    }
+
+    #[test]
+    fn driving_space_maps_to_a_handbrake_without_on_foot_binding() {
+        let cfg = default_bindings();
+        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true);
+        assert_ne!(buttons & A, 0, "Space should press A handbrake while driving");
+        assert_eq!(buttons & X, 0, "Space must not also trigger on-foot X binding");
+    }
+
+    #[test]
+    fn driving_rmb_does_not_strobe_lb_while_lmb_fires_rb() {
+        let cfg = default_bindings();
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 1.0, 0.0, 0.0);
+        apply_driving_overrides(&cfg, &[], MB_RIGHT, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!(buttons & LEFT_SHOULDER, 0, "RMB must not press LB while driving");
+        assert_eq!(lt, 0.0, "RMB must not apply brake trigger in keyboard driving");
+
+        apply_driving_overrides(&cfg, &[], MB_LEFT, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_ne!(buttons & RIGHT_SHOULDER, 0, "LMB should press RB while driving");
+
+        let mut wheel_buttons = 0u32;
+        apply_driving_overrides(&cfg, &[], MB_LEFT, true, &mut wheel_buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!(
+            wheel_buttons & RIGHT_SHOULDER,
+            0,
+            "LMB must not press RB while the radial wheel is open"
+        );
+    }
+
+    #[test]
+    fn driving_preserves_gas_brake_and_motorcycle_lean() {
+        let cfg = default_bindings();
+        let keys = [ks(b'W'), ks(0xA0)];
+        let mut buttons = eval_buttons(&cfg, &keys, 0, true);
+        let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+        apply_driving_overrides(&cfg, &keys, 0, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
+        assert_eq!(buttons & A, 0, "Shift lean should suppress on-foot A binding");
     }
 }
