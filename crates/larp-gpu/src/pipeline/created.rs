@@ -284,7 +284,7 @@ fn write_records<'a>(
 }
 
 fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
-    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| shader.container.as_slice()))
+    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| &*shader.container))
 }
 
 /// Appends what was put aside and the files lack: the containers first,
