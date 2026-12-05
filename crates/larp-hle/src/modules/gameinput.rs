@@ -422,8 +422,9 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
+    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let anything = !keys.is_empty() || pad_pressed;
-    menu::input(held, anything)
+    menu::input_with_keys(held, anything, &raw_vks)
 }
 
 #[repr(C)]

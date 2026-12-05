@@ -11,8 +11,9 @@
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use super::{
@@ -44,7 +45,13 @@ pub fn controls_mode() -> ControlsMode {
 }
 
 pub fn mnk_enabled() -> bool {
-    controls_mode() != ControlsMode::Pad
+    if controls_mode() == ControlsMode::Pad {
+        return false;
+    }
+    if !STORE_INIT.load(Ordering::Acquire) {
+        let _ = store();
+    }
+    MNK_LIVE_ENABLED.load(Ordering::Relaxed)
 }
 
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
@@ -53,6 +60,11 @@ static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static REGISTERED: AtomicBool = AtomicBool::new(false);
+static STORE_INIT: AtomicBool = AtomicBool::new(false);
+static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
+static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
+static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
+static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
@@ -61,6 +73,176 @@ static VEHICLE_AUTO_CENTER: AtomicBool = AtomicBool::new(true);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+
+const MIN_SENS: f32 = 0.05;
+const MAX_SENS: f32 = 10.0;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ControlMeta {
+    pub(crate) key: &'static str,
+    pub(crate) aliases: &'static [&'static str],
+    pub(crate) label: &'static str,
+    pub(crate) about: &'static str,
+    pub(crate) default_text: &'static str,
+}
+
+/// Ordered list of controls editable live in `F10 -> Controls`.
+pub(crate) const CONTROLS: &[ControlMeta] = &[
+    ControlMeta {
+        key: "move_up",
+        aliases: &["moveup"],
+        label: "Move forward / Gas",
+        about: "Move forward on foot, or accelerate in a vehicle.",
+        default_text: "W",
+    },
+    ControlMeta {
+        key: "move_down",
+        aliases: &["movedown"],
+        label: "Move backward / Brake",
+        about: "Move backward on foot, or brake/reverse in a vehicle.",
+        default_text: "S",
+    },
+    ControlMeta {
+        key: "move_left",
+        aliases: &["moveleft"],
+        label: "Move left / Steer left",
+        about: "Strafe left on foot, or steer left in a vehicle.",
+        default_text: "A",
+    },
+    ControlMeta {
+        key: "move_right",
+        aliases: &["moveright"],
+        label: "Move right / Steer right",
+        about: "Strafe right on foot, or steer right in a vehicle.",
+        default_text: "D",
+    },
+    ControlMeta {
+        key: "sprint",
+        aliases: &["a"],
+        label: "Sprint / Handbrake (A)",
+        about: "Xbox A: sprint on foot, handbrake in vehicles, confirm in menus.",
+        default_text: "Shift",
+    },
+    ControlMeta {
+        key: "jump",
+        aliases: &["x"],
+        label: "Jump / Melee (X)",
+        about: "Xbox X: jump/climb/melee on foot, switch weapon in vehicles.",
+        default_text: "Space",
+    },
+    ControlMeta {
+        key: "reload",
+        aliases: &["b"],
+        label: "Reload / Cancel (B)",
+        about: "Xbox B: reload weapon, melee/cancel, back in menus.",
+        default_text: "R",
+    },
+    ControlMeta {
+        key: "enter_vehicle",
+        aliases: &["y"],
+        label: "Enter / Hijack (Y)",
+        about: "Xbox Y: enter, hijack, or exit vehicles.",
+        default_text: "F",
+    },
+    ControlMeta {
+        key: "interact",
+        aliases: &[],
+        label: "Interact (D-pad Right)",
+        about: "Context interact action (also drives D-pad Right).",
+        default_text: "E",
+    },
+    ControlMeta {
+        key: "weapon_wheel",
+        aliases: &["lb"],
+        label: "Weapon wheel (LB)",
+        about: "Left bumper: hold to open the weapon/item wheel.",
+        default_text: "Tab",
+    },
+    ControlMeta {
+        key: "cover",
+        aliases: &["rb"],
+        label: "Cover / Car fire (RB)",
+        about: "Right bumper: take cover on foot, fire weapon from vehicle.",
+        default_text: "Q",
+    },
+    ControlMeta {
+        key: "crouch",
+        aliases: &["ls"],
+        label: "Crouch / Horn (LS)",
+        about: "Left stick click: crouch/stealth on foot, horn in vehicles.",
+        default_text: "Ctrl",
+    },
+    ControlMeta {
+        key: "look_behind",
+        aliases: &["rs"],
+        label: "Look behind (RS)",
+        about: "Right stick click: look behind you (MMB also triggers RS).",
+        default_text: "C",
+    },
+    ControlMeta {
+        key: "focus",
+        aliases: &[],
+        label: "Focus / Special (LS+RS)",
+        about: "Presses LS + RS together in one button (CapsLock, Mouse4, Mouse5, or any key).",
+        default_text: "CapsLock",
+    },
+    ControlMeta {
+        key: "menu",
+        aliases: &["start"],
+        label: "Pause / Menu (Start)",
+        about: "Open the pause menu.",
+        default_text: "Esc",
+    },
+    ControlMeta {
+        key: "view",
+        aliases: &["back", "select"],
+        label: "Camera / View (Back)",
+        about: "Cycle camera distance or view mode.",
+        default_text: "V",
+    },
+    ControlMeta {
+        key: "dpad_up",
+        aliases: &["dpadup"],
+        label: "D-pad Up (Phone)",
+        about: "D-pad Up: phone / menu up.",
+        default_text: "Up",
+    },
+    ControlMeta {
+        key: "dpad_down",
+        aliases: &["dpaddown"],
+        label: "D-pad Down",
+        about: "D-pad Down: character switch / menu down.",
+        default_text: "Down",
+    },
+    ControlMeta {
+        key: "dpad_left",
+        aliases: &["dpadleft"],
+        label: "D-pad Left",
+        about: "D-pad Left: context action / menu left.",
+        default_text: "Left",
+    },
+    ControlMeta {
+        key: "dpad_right",
+        aliases: &["dpadright"],
+        label: "D-pad Right",
+        about: "D-pad Right: interact / menu right.",
+        default_text: "Right",
+    },
+    ControlMeta {
+        key: "shoot_key",
+        aliases: &["rt"],
+        label: "Shoot fallback (RT)",
+        about: "Keyboard fallback for Right Trigger (LMB always fires/accelerates).",
+        default_text: "X",
+    },
+    ControlMeta {
+        key: "aim_key",
+        aliases: &["lt"],
+        label: "Aim fallback (LT)",
+        about: "Keyboard fallback for Left Trigger (RMB always aims/brakes).",
+        default_text: "Z",
+    },
+];
 
 const MB_LEFT: u32 = 1 << 0;
 const MB_RIGHT: u32 = 1 << 1;
@@ -71,6 +253,8 @@ const MB_X2: u32 = 1 << 4;
 struct Bindings {
     // Map of virtual key code -> button bit
     buttons: Vec<(u8, u32)>,
+    /// Keys or side mouse buttons that press LS + RS simultaneously (Focus / Special).
+    focus_vks: Vec<u8>,
     left_trigger_vk: u8,
     right_trigger_vk: u8,
     move_up: u8,
@@ -93,6 +277,9 @@ fn parse_vk(name: &str) -> Option<u8> {
         }
     }
     match s.as_str() {
+        "MOUSE3" | "MMB" => Some(0x04),
+        "MOUSE4" | "XBUTTON1" => Some(0x05),
+        "MOUSE5" | "XBUTTON2" => Some(0x06),
         "SPACE" | "SPACEBAR" => Some(0x20),
         "SHIFT" => Some(0x10),
         "LSHIFT" | "LEFT_SHIFT" | "LEFTSHIFT" => Some(0xA0),
@@ -155,6 +342,65 @@ fn parse_vk(name: &str) -> Option<u8> {
     }
 }
 
+fn vk_name(vk: u8) -> String {
+    if vk.is_ascii_uppercase() || vk.is_ascii_digit() {
+        return (vk as char).to_string();
+    }
+    match vk {
+        0x04 => "Mouse3".to_owned(),
+        0x05 => "Mouse4".to_owned(),
+        0x06 => "Mouse5".to_owned(),
+        0x20 => "Space".to_owned(),
+        0x10 => "Shift".to_owned(),
+        0xA0 => "LShift".to_owned(),
+        0xA1 => "RShift".to_owned(),
+        0x11 => "Ctrl".to_owned(),
+        0xA2 => "LCtrl".to_owned(),
+        0xA3 => "RCtrl".to_owned(),
+        0x12 => "Alt".to_owned(),
+        0xA4 => "LAlt".to_owned(),
+        0xA5 => "RAlt".to_owned(),
+        0x09 => "Tab".to_owned(),
+        0x0D => "Enter".to_owned(),
+        0x1B => "Esc".to_owned(),
+        0x08 => "Backspace".to_owned(),
+        0x26 => "Up".to_owned(),
+        0x28 => "Down".to_owned(),
+        0x25 => "Left".to_owned(),
+        0x27 => "Right".to_owned(),
+        0x14 => "CapsLock".to_owned(),
+        0x2D => "Insert".to_owned(),
+        0x2E => "Delete".to_owned(),
+        0x24 => "Home".to_owned(),
+        0x23 => "End".to_owned(),
+        0x21 => "PageUp".to_owned(),
+        0x22 => "PageDown".to_owned(),
+        0x70..=0x7B => format!("F{}", vk - 0x70 + 1),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0xBD => "Minus".to_owned(),
+        0xBB => "Equals".to_owned(),
+        0xBC => "Comma".to_owned(),
+        0xBE => "Period".to_owned(),
+        0xBF => "Slash".to_owned(),
+        0xBA => "Semicolon".to_owned(),
+        0xDB => "LBracket".to_owned(),
+        0xDD => "RBracket".to_owned(),
+        0xDC => "Backslash".to_owned(),
+        0xC0 => "Grave".to_owned(),
+        0xDE => "Quote".to_owned(),
+        other => format!("0x{other:02X}"),
+    }
+}
+
+fn normalize_rebind_vk(vk: u8) -> u8 {
+    match vk {
+        0xA0 | 0xA1 => 0x10, // LShift / RShift -> Shift
+        0xA2 | 0xA3 => 0x11, // LCtrl / RCtrl -> Ctrl
+        0xA4 | 0xA5 => 0x12, // LAlt / RAlt -> Alt
+        other => other,
+    }
+}
+
 fn parse_ini_text(text: &str) -> HashMap<String, String> {
     let mut custom = HashMap::new();
     for line in text.trim_start_matches('\u{FEFF}').lines() {
@@ -184,9 +430,187 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
     }
 }
 
-fn load_config() -> &'static Bindings {
-    static CONFIG: OnceLock<Bindings> = OnceLock::new();
-    CONFIG.get_or_init(|| {
+struct LiveStore {
+    path: PathBuf,
+    raw_text: String,
+    entries: HashMap<String, String>,
+    bindings: Arc<Bindings>,
+    sens: f32,
+    invert_y: bool,
+    wheel_invert: bool,
+    vehicle_auto_center: bool,
+    keyboard_driving: bool,
+    enabled: bool,
+}
+
+fn default_controls_save_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(bin) = exe.parent() {
+            if bin
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+                && let Some(root) = bin.parent()
+            {
+                return root.join("controls.ini");
+            }
+            return bin.join("controls.ini");
+        }
+    }
+    PathBuf::from("controls.ini")
+}
+
+fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
+    let key_for = |names: &[&str], default: u8| -> Vec<u8> {
+        for &name in names {
+            if let Some(raw) = custom.get(name) {
+                let trimmed = raw.trim();
+                if trimmed.eq_ignore_ascii_case("none")
+                    || trimmed.eq_ignore_ascii_case("unbound")
+                {
+                    return Vec::new();
+                }
+                let parsed: Vec<u8> = trimmed
+                    .split(',')
+                    .filter_map(|part| parse_vk(part.trim()))
+                    .collect();
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+        vec![default]
+    };
+
+    // Supports both larp controls.ini names (sprint, jump, enter_vehicle, ...)
+    // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
+    // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
+    let mut buttons: Vec<(u8, u32)> = Vec::new();
+    let mut push_bind = |names: &[&str], default: u8, bit: u32| {
+        for vk in key_for(names, default) {
+            buttons.push((vk, bit));
+        }
+    };
+    push_bind(&["menu", "start"], 0x1B, MENU);
+    push_bind(&["pause"], b'P', MENU);
+    push_bind(&["view", "back", "select"], b'V', VIEW);
+    push_bind(&["map"], b'M', MENU);
+    push_bind(&["a", "sprint"], 0x10, A);
+    push_bind(&["confirm"], 0x0D, A);
+    push_bind(&["x", "jump"], 0x20, X);
+    push_bind(&["b", "reload"], b'R', B);
+    push_bind(&["cancel"], 0x08, B);
+    push_bind(&["y", "enter_vehicle"], b'F', Y);
+    push_bind(&["interact"], b'E', RIGHT);
+    push_bind(&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
+    push_bind(&["rb", "cover"], b'Q', RIGHT_SHOULDER);
+    push_bind(&["ls", "crouch"], 0x11, LEFT_STICK);
+    push_bind(&["rs", "look_behind"], b'C', RIGHT_STICK);
+    push_bind(&["dpadup", "dpad_up"], 0x26, UP);
+    push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
+    push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
+    push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+    buttons.push((b'1', UP));
+    buttons.push((b'2', DOWN));
+    buttons.push((b'3', LEFT));
+    buttons.push((b'4', RIGHT));
+
+    let single_key = |names: &[&str], default: u8| -> u8 {
+        for &name in names {
+            if let Some(raw) = custom.get(name) {
+                let trimmed = raw.trim();
+                if trimmed.eq_ignore_ascii_case("none")
+                    || trimmed.eq_ignore_ascii_case("unbound")
+                {
+                    return 0;
+                }
+                if let Some(vk) = trimmed.split(',').find_map(|part| parse_vk(part.trim())) {
+                    return vk;
+                }
+            }
+        }
+        default
+    };
+
+    Bindings {
+        buttons,
+        focus_vks: key_for(&["focus"], 0x14),
+        left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
+        right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
+        move_up: single_key(&["moveup", "move_up"], b'W'),
+        move_down: single_key(&["movedown", "move_down"], b'S'),
+        move_left: single_key(&["moveleft", "move_left"], b'A'),
+        move_right: single_key(&["moveright", "move_right"], b'D'),
+    }
+}
+
+/// Updates `key = value` inside an INI text in place while preserving comments,
+/// sections, and unrelated lines. Removes duplicate `aliases` so old alias keys
+/// cannot shadow a newly edited value.
+fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> String {
+    let matches_target = |k: &str| -> bool {
+        k.eq_ignore_ascii_case(key) || aliases.iter().any(|a| k.eq_ignore_ascii_case(a))
+    };
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for raw_line in text.trim_start_matches('\u{FEFF}').lines() {
+        let trimmed = raw_line.trim();
+        let code = trimmed.split([';', '#']).next().unwrap_or("").trim();
+        if !code.is_empty()
+            && !code.starts_with('[')
+            && let Some((lhs, _)) = code.split_once('=')
+            && matches_target(lhs.trim())
+        {
+            if !replaced {
+                out_lines.push(format!("{key} = {value}"));
+                replaced = true;
+            }
+            continue;
+        }
+        out_lines.push(raw_line.to_owned());
+    }
+    if !replaced {
+        if out_lines.is_empty() {
+            out_lines.push("# Mouse & Keyboard controls for larp (editable live via F10 -> Controls)".to_owned());
+        }
+        out_lines.push(format!("{key} = {value}"));
+    }
+    let mut joined = out_lines.join(eol);
+    joined.push_str(eol);
+    joined
+}
+
+fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("ini.new");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn sync_atomics(s: &LiveStore) {
+    SENS_BITS.store(s.sens.to_bits(), Ordering::Relaxed);
+    INVERT_Y.store(s.invert_y, Ordering::Relaxed);
+    WHEEL_INVERT.store(s.wheel_invert, Ordering::Relaxed);
+    VEHICLE_AUTO_CENTER.store(s.vehicle_auto_center, Ordering::Relaxed);
+    KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
+    MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
+    CONFIG_REV.fetch_add(1, Ordering::Release);
+    STORE_INIT.store(true, Ordering::Release);
+}
+
+fn store() -> &'static Mutex<LiveStore> {
+    static STORE: OnceLock<Mutex<LiveStore>> = OnceLock::new();
+    STORE.get_or_init(|| {
         let mut sens = std::env::var("LARP_MOUSE_SENS")
             .or_else(|_| std::env::var("DARNER_MOUSE_SENS"))
             .ok()
@@ -202,14 +626,18 @@ fn load_config() -> &'static Bindings {
         let mut auto_center = std::env::var("LARP_VEHICLE_AUTO_CENTER")
             .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
             .map_or(true, |v| v.trim() != "0");
-        let mut keyboard_driving = std::env::var("LARP_KEYBOARD_DRIVING").is_ok_and(|v| v.trim() == "1");
+        let mut keyboard_driving =
+            std::env::var("LARP_KEYBOARD_DRIVING").is_ok_and(|v| v.trim() == "1");
+        let mut enabled = controls_mode() != ControlsMode::Pad;
 
         let mut custom: HashMap<String, String> = HashMap::new();
-        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        let mut raw_text = String::new();
+        let mut loaded_path: Option<PathBuf> = None;
+        let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
             let trimmed = explicit.trim();
             if !trimmed.is_empty() {
-                candidates.push(std::path::PathBuf::from(trimmed));
+                candidates.push(PathBuf::from(trimmed));
             }
         }
         if let Ok(exe) = std::env::current_exe() {
@@ -224,9 +652,13 @@ fn load_config() -> &'static Bindings {
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join("controls.ini"));
         }
-        for path in candidates {
-            if let Ok(text) = std::fs::read_to_string(&path) {
+        let mut tried: Vec<String> = Vec::new();
+        for path in &candidates {
+            tried.push(path.display().to_string());
+            if let Ok(text) = std::fs::read_to_string(path) {
                 custom = parse_ini_text(&text);
+                raw_text = text;
+                loaded_path = Some(path.clone());
                 tracing::info!(
                     path = %path.display(),
                     entries = custom.len(),
@@ -234,6 +666,12 @@ fn load_config() -> &'static Bindings {
                 );
                 break;
             }
+        }
+        if custom.is_empty() {
+            tracing::warn!(
+                searched = %tried.join("; "),
+                "no controls.ini found (default keybinds in use). To customise keys, copy controls.example.ini to controls.ini in your Larp folder (next to options.ini), or set LARP_CONTROLS_INI to its full path"
+            );
         }
 
         if let Some(v) = custom
@@ -246,93 +684,278 @@ fn load_config() -> &'static Bindings {
             }
         }
         if let Some(v) = custom.get("invert_y") {
-            invert_y = v == "1" || v.eq_ignore_ascii_case("true");
+            invert_y = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         }
         if let Some(v) = custom.get("wheel_invert") {
-            wheel_inv = v == "1" || v.eq_ignore_ascii_case("true");
+            wheel_inv = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         }
         if let Some(v) = custom.get("vehicle_auto_center") {
-            auto_center = !(v == "0" || v.eq_ignore_ascii_case("false"));
+            auto_center = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
+        }
+        if controls_mode() == ControlsMode::Auto
+            && let Some(v) = custom.get("enabled")
+        {
+            enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
         }
         if let Some(v) = custom.get("keyboard_driving") {
-            keyboard_driving = v == "1" || v.eq_ignore_ascii_case("true");
+            keyboard_driving = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         }
 
-        SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
-        INVERT_Y.store(invert_y, Ordering::Relaxed);
-        WHEEL_INVERT.store(wheel_inv, Ordering::Relaxed);
-        VEHICLE_AUTO_CENTER.store(auto_center, Ordering::Relaxed);
-        KEYBOARD_DRIVING.store(keyboard_driving, Ordering::Relaxed);
-
-        let key_for = |names: &[&str], default: u8| -> Vec<u8> {
-            for &name in names {
-                if let Some(raw) = custom.get(name) {
-                    let parsed: Vec<u8> = raw
-                        .split(',')
-                        .filter_map(|part| parse_vk(part.trim()))
-                        .collect();
-                    if !parsed.is_empty() {
-                        return parsed;
-                    }
-                }
-            }
-            vec![default]
-        };
-
-        // Supports both larp controls.ini names (sprint, jump, enter_vehicle, ...)
-        // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
-        // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
-        let mut buttons: Vec<(u8, u32)> = Vec::new();
-        let mut push_bind = |names: &[&str], default: u8, bit: u32| {
-            for vk in key_for(names, default) {
-                buttons.push((vk, bit));
-            }
-        };
-        push_bind(&["menu", "start"], 0x1B, MENU);
-        push_bind(&["pause"], b'P', MENU);
-        push_bind(&["view", "back", "select"], b'V', VIEW);
-        push_bind(&["map"], b'M', MENU);
-        push_bind(&["a", "sprint"], 0x10, A);
-        push_bind(&["confirm"], 0x0D, A);
-        push_bind(&["x", "jump"], 0x20, X);
-        push_bind(&["b", "reload"], b'R', B);
-        push_bind(&["cancel"], 0x08, B);
-        push_bind(&["y", "enter_vehicle"], b'F', Y);
-        push_bind(&["interact"], b'E', RIGHT);
-        push_bind(&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
-        push_bind(&["rb", "cover"], b'Q', RIGHT_SHOULDER);
-        push_bind(&["ls", "crouch"], 0x11, LEFT_STICK);
-        push_bind(&["rs", "look_behind"], b'C', RIGHT_STICK);
-        push_bind(&["dpadup", "dpad_up"], 0x26, UP);
-        push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
-        push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
-        push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
-        buttons.push((b'1', UP));
-        buttons.push((b'2', DOWN));
-        buttons.push((b'3', LEFT));
-        buttons.push((b'4', RIGHT));
-
-        let single_key = |names: &[&str], default: u8| -> u8 {
-            key_for(names, default).into_iter().next().unwrap_or(default)
-        };
-
+        let bindings = Arc::new(build_bindings(&custom));
         tracing::info!(
             sensitivity = sens,
             invert_y,
             wheel_invert = wheel_inv,
-            binds = buttons.len(),
+            binds = bindings.buttons.len(),
             "mouse & keyboard config ready"
         );
 
-        Bindings {
-            buttons,
-            left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
-            right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
-            move_up: single_key(&["moveup", "move_up"], b'W'),
-            move_down: single_key(&["movedown", "move_down"], b'S'),
-            move_left: single_key(&["moveleft", "move_left"], b'A'),
-            move_right: single_key(&["moveright", "move_right"], b'D'),
+        let live = LiveStore {
+            path: loaded_path.unwrap_or_else(default_controls_save_path),
+            raw_text,
+            entries: custom,
+            bindings,
+            sens,
+            invert_y,
+            wheel_invert: wheel_inv,
+            vehicle_auto_center: auto_center,
+            keyboard_driving,
+            enabled,
+        };
+        sync_atomics(&live);
+        Mutex::new(live)
+    })
+}
+
+/// Returns the active bindings snapshot (cached per thread via `CONFIG_REV` so
+/// the 8 ms poll never contends on `store()` unless settings were edited).
+fn load_config() -> Arc<Bindings> {
+    if !STORE_INIT.load(Ordering::Acquire) {
+        let _ = store();
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(u64, Arc<Bindings>)>> = const { std::cell::RefCell::new(None) };
+    }
+    let rev = CONFIG_REV.load(Ordering::Acquire);
+    CACHE.with(|cell| {
+        if let Some((cached_rev, ref b)) = *cell.borrow()
+            && cached_rev == rev
+        {
+            return Arc::clone(b);
         }
+        let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        let b = Arc::clone(&guard.bindings);
+        let cur_rev = CONFIG_REV.load(Ordering::Acquire);
+        drop(guard);
+        *cell.borrow_mut() = Some((cur_rev, Arc::clone(&b)));
+        b
+    })
+}
+
+fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
+    let (path, text) = {
+        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard);
+        guard.bindings = Arc::new(build_bindings(&guard.entries));
+        sync_atomics(&guard);
+        (guard.path.clone(), guard.raw_text.clone())
+    };
+    save_atomic(&path, &text)
+        .map(|()| path)
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn controls_path() -> PathBuf {
+    store().lock().unwrap_or_else(|e| e.into_inner()).path.clone()
+}
+
+pub(crate) fn set_capturing_rebind(capturing: bool) {
+    REBIND_CAPTURING.store(capturing, Ordering::Relaxed);
+    REBIND_MOUSE_VK.store(0, Ordering::Relaxed);
+}
+
+pub(crate) fn take_rebind_mouse_vk() -> Option<u8> {
+    match REBIND_MOUSE_VK.swap(0, Ordering::Relaxed) {
+        0 => None,
+        vk => Some(vk),
+    }
+}
+
+pub(crate) fn live_enabled() -> bool {
+    mnk_enabled()
+}
+
+pub(crate) fn set_live_enabled(on: bool) -> Result<PathBuf, String> {
+    if controls_mode() == ControlsMode::Pad {
+        return Err("fixed by LARP_CONTROLS=pad".to_owned());
+    }
+    mutate_and_save(|s| {
+        s.enabled = on;
+        let val = if on { "1" } else { "0" };
+        s.entries.insert("enabled".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "enabled", &[], val);
+    })
+}
+
+pub(crate) fn set_sensitivity(sens: f32) -> Result<PathBuf, String> {
+    let clamped = sens.clamp(MIN_SENS, MAX_SENS);
+    mutate_and_save(|s| {
+        s.sens = clamped;
+        let val = format!("{clamped:.2}");
+        s.entries.insert("sensitivity".to_owned(), val.clone());
+        s.entries.remove("mouse_sensitivity");
+        s.raw_text = upsert_ini_key(&s.raw_text, "sensitivity", &["mouse_sensitivity"], &val);
+    })
+}
+
+pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
+    let cur = look_sensitivity();
+    let next = (cur * factor).clamp(MIN_SENS, MAX_SENS);
+    let _ = set_sensitivity(next);
+    next
+}
+
+pub(crate) fn set_invert_y(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.invert_y = on;
+        let val = if on { "1" } else { "0" };
+        s.entries.insert("invert_y".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "invert_y", &[], val);
+    })
+}
+
+pub(crate) fn wheel_invert() -> bool {
+    let _ = load_config();
+    WHEEL_INVERT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_wheel_invert(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.wheel_invert = on;
+        let val = if on { "1" } else { "0" };
+        s.entries.insert("wheel_invert".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "wheel_invert", &[], val);
+    })
+}
+
+pub(crate) fn set_vehicle_auto_center(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        s.vehicle_auto_center = on;
+        let val = if on { "1" } else { "0" };
+        s.entries
+            .insert("vehicle_auto_center".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "vehicle_auto_center", &[], val);
+    })
+}
+
+pub(crate) fn format_binding(control_key: &str) -> String {
+    let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
+        return "(unknown)".to_owned();
+    };
+    let lookup = std::iter::once(meta.key)
+        .chain(meta.aliases.iter().copied())
+        .find_map(|k| guard.entries.get(k));
+    match lookup {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
+                "(unbound)".to_owned()
+            } else {
+                let names: Vec<String> = trimmed
+                    .split(',')
+                    .filter_map(|p| parse_vk(p.trim()).map(vk_name))
+                    .collect();
+                if names.is_empty() {
+                    meta.default_text.to_owned()
+                } else {
+                    names.join(", ")
+                }
+            }
+        }
+        None => meta.default_text.to_owned(),
+    }
+}
+
+pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, PathBuf), String> {
+    let meta = CONTROLS
+        .iter()
+        .find(|m| m.key == control_key)
+        .ok_or_else(|| format!("unknown control: {control_key}"))?;
+    let vk = normalize_rebind_vk(raw_vk);
+    let name = vk_name(vk);
+    let path = mutate_and_save(|s| {
+        for &alias in meta.aliases {
+            s.entries.remove(alias);
+        }
+        s.entries.insert(meta.key.to_owned(), name.clone());
+        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &name);
+    })?;
+    Ok((name, path))
+}
+
+pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
+    let meta = CONTROLS
+        .iter()
+        .find(|m| m.key == control_key)
+        .ok_or_else(|| format!("unknown control: {control_key}"))?;
+    mutate_and_save(|s| {
+        for &alias in meta.aliases {
+            s.entries.remove(alias);
+        }
+        s.entries.insert(meta.key.to_owned(), "none".to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, "none");
+    })
+}
+
+fn default_controls_ini_text() -> String {
+    let mut lines = vec![
+        "# Mouse & Keyboard controls for larp (editable live via F10 -> Controls)".to_owned(),
+        "enabled = 1".to_owned(),
+        "sensitivity = 1.00".to_owned(),
+        "invert_y = 0".to_owned(),
+        "wheel_invert = 0".to_owned(),
+        "vehicle_auto_center = 1".to_owned(),
+    ];
+    for m in CONTROLS {
+        lines.push(format!("{} = {}", m.key, m.default_text));
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
+}
+
+pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        let mut text = default_controls_ini_text();
+        if s.keyboard_driving {
+            text = upsert_ini_key(&text, "keyboard_driving", &[], "1");
+        }
+        s.raw_text = text;
+        s.entries = parse_ini_text(&s.raw_text);
+        s.sens = 1.0;
+        s.invert_y = false;
+        s.wheel_invert = false;
+        s.vehicle_auto_center = true;
+        s.enabled = controls_mode() != ControlsMode::Pad;
+    })
+}
+
+pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        let mut text = default_controls_ini_text();
+        if s.keyboard_driving {
+            text = upsert_ini_key(&text, "keyboard_driving", &[], "1");
+        }
+        text = upsert_ini_key(&text, "crouch", &["ls"], "Shift");
+        text = upsert_ini_key(&text, "sprint", &["a"], "Ctrl");
+        s.raw_text = text;
+        s.entries = parse_ini_text(&s.raw_text);
+        s.sens = 1.0;
+        s.invert_y = false;
+        s.wheel_invert = false;
+        s.vehicle_auto_center = true;
+        s.enabled = controls_mode() != ControlsMode::Pad;
     })
 }
 
@@ -341,7 +964,8 @@ fn load_config() -> &'static Bindings {
 /// (`larp_game::prompts::use_bound_keys`). The right stick's directions are
 /// the mouse and are left out, so their prompts keep the stick's picture.
 pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
-    bound_keys_of(load_config())
+    let cfg = load_config();
+    bound_keys_of(&cfg)
 }
 
 fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
@@ -366,11 +990,22 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     };
     let then = |mut first: Vec<u8>, more: &[u8]| -> Vec<u8> {
         for &vk in more {
-            if !first.contains(&vk) {
+            if vk != 0 && !first.contains(&vk) {
                 first.push(vk);
             }
         }
         first
+    };
+    let one = |vk: u8| if vk != 0 { vec![vk] } else { Vec::new() };
+    let mouse_claimed = |vk: u8| {
+        cfg.buttons.iter().any(|&(k, _)| k == vk) || cfg.focus_vks.contains(&vk)
+    };
+    let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
+        if mouse_claimed(vk) {
+            first
+        } else {
+            then(first, &[vk])
+        }
     };
     vec![
         (C::Menu, keys(MENU)),
@@ -383,17 +1018,17 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::Down, keys(DOWN)),
         (C::Left, keys(LEFT)),
         (C::Right, keys(RIGHT)),
-        (C::LeftShoulder, then(keys(LEFT_SHOULDER), &[VK_XBUTTON1])),
-        (C::RightShoulder, then(keys(RIGHT_SHOULDER), &[VK_XBUTTON2])),
+        (C::LeftShoulder, then_mouse(keys(LEFT_SHOULDER), VK_XBUTTON1)),
+        (C::RightShoulder, then_mouse(keys(RIGHT_SHOULDER), VK_XBUTTON2)),
         (C::LeftStick, keys(LEFT_STICK)),
-        (C::RightStick, then(keys(RIGHT_STICK), &[VK_MBUTTON])),
+        (C::RightStick, then_mouse(keys(RIGHT_STICK), VK_MBUTTON)),
         // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
         (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
         (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
-        (C::LeftStickUp, vec![cfg.move_up]),
-        (C::LeftStickDown, vec![cfg.move_down]),
-        (C::LeftStickLeft, vec![cfg.move_left]),
-        (C::LeftStickRight, vec![cfg.move_right]),
+        (C::LeftStickUp, one(cfg.move_up)),
+        (C::LeftStickDown, one(cfg.move_down)),
+        (C::LeftStickLeft, one(cfg.move_left)),
+        (C::LeftStickRight, one(cfg.move_right)),
     ]
 }
 
@@ -508,6 +1143,9 @@ pub fn handle_window_message(
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
     if !mnk_enabled() {
+        if CAPTURED.load(Ordering::Relaxed) {
+            set_capture(hwnd, false);
+        }
         return false;
     }
     if !REGISTERED.load(Ordering::Relaxed) {
@@ -562,6 +1200,9 @@ pub fn handle_window_message(
             false
         }
         wm::WM_LBUTTONDOWN => {
+            if crate::settings::is_open() || REBIND_CAPTURING.load(Ordering::Relaxed) {
+                return false;
+            }
             if !CAPTURED.load(Ordering::Relaxed) && super::maps_keys() {
                 set_capture(hwnd, true);
                 return true;
@@ -582,6 +1223,10 @@ pub fn handle_window_message(
             false
         }
         wm::WM_MBUTTONDOWN => {
+            if REBIND_CAPTURING.load(Ordering::Relaxed) {
+                REBIND_MOUSE_VK.store(0x04, Ordering::Relaxed);
+                return true;
+            }
             MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
             false
         }
@@ -591,6 +1236,15 @@ pub fn handle_window_message(
         }
         wm::WM_XBUTTONDOWN => {
             let hi = (wparam >> 16) as u16;
+            if REBIND_CAPTURING.load(Ordering::Relaxed) {
+                if hi == 1 {
+                    REBIND_MOUSE_VK.store(0x05, Ordering::Relaxed);
+                    return true;
+                } else if hi == 2 {
+                    REBIND_MOUSE_VK.store(0x06, Ordering::Relaxed);
+                    return true;
+                }
+            }
             if hi == 1 {
                 MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
             } else if hi == 2 {
@@ -620,9 +1274,22 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KEYDOWN => {
-            // Alt+M or F10 releases mouse capture cleanly
+            // F10 releases mouse capture cleanly; '[' / ']' adjust look sensitivity live while captured.
             if wparam == 0x79 /* VK_F10 */ {
                 set_capture(hwnd, false);
+            } else if (lparam & (1 << 30)) == 0
+                && CAPTURED.load(Ordering::Relaxed)
+                && !crate::settings::is_open()
+            {
+                if wparam == 0xDB /* '[' */ {
+                    let next = adjust_sensitivity(1.0 / 1.15);
+                    tracing::info!(sensitivity = next, "mouse sensitivity decreased");
+                    return true;
+                } else if wparam == 0xDD /* ']' */ {
+                    let next = adjust_sensitivity(1.15);
+                    tracing::info!(sensitivity = next, "mouse sensitivity increased");
+                    return true;
+                }
             }
             false
         }
@@ -720,6 +1387,42 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
     ((vx * gain).clamp(-1.0, 1.0), (vy * gain).clamp(-1.0, 1.0))
 }
 
+fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
+    match vk {
+        0x04 => mb & MB_MIDDLE != 0,
+        0x05 => mb & MB_X1 != 0,
+        0x06 => mb & MB_X2 != 0,
+        _ => key_held(keys, vk),
+    }
+}
+
+fn eval_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, driving: bool) -> u32 {
+    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
+    let mut buttons = cfg
+        .buttons
+        .iter()
+        .filter(|&&(vk, _)| !(driving && lean_key(vk)) && bound_vk_held(keys, mb, vk))
+        .fold(0u32, |all, &(_, bit)| all | bit);
+
+    if cfg.focus_vks.iter().copied().any(|vk| bound_vk_held(keys, mb, vk)) {
+        buttons |= LEFT_STICK | RIGHT_STICK;
+    }
+
+    let mouse_claimed = |vk: u8| {
+        cfg.buttons.iter().any(|&(k, _)| k == vk) || cfg.focus_vks.contains(&vk)
+    };
+    if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
+        buttons |= RIGHT_STICK;
+    }
+    if mb & MB_X1 != 0 && !mouse_claimed(0x05) {
+        buttons |= LEFT_SHOULDER;
+    }
+    if mb & MB_X2 != 0 && !mouse_claimed(0x06) {
+        buttons |= RIGHT_SHOULDER;
+    }
+    buttons
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -731,30 +1434,16 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     };
 
-    // Keyboard driving (`crate::vehicle`, opt-in): at the wheel Shift / Ctrl
-    // lean (below) instead of pressing what they are bound to.
-    let driving = crate::vehicle::keyboard_driving() && crate::vehicle::seat() == crate::vehicle::Seat::Driver;
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
-    let mut buttons = cfg
-        .buttons
-        .iter()
-        .filter(|(vk, _)| !(driving && lean_key(*vk)) && on(*vk) != 0.0)
-        .fold(0u32, |all, (_, bit)| all | bit);
-
     let mb = if CAPTURED.load(Ordering::Relaxed) {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
     };
-    if mb & MB_MIDDLE != 0 {
-        buttons |= RIGHT_STICK;
-    }
-    if mb & MB_X1 != 0 {
-        buttons |= LEFT_SHOULDER;
-    }
-    if mb & MB_X2 != 0 {
-        buttons |= RIGHT_SHOULDER;
-    }
+
+    // Keyboard driving (`crate::vehicle`, opt-in): at the wheel Shift / Ctrl
+    // lean (below) instead of pressing what they are bound to.
+    let driving = crate::vehicle::keyboard_driving() && crate::vehicle::seat() == crate::vehicle::Seat::Driver;
+    let mut buttons = eval_buttons(&cfg, keys, mb, driving);
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel > 0 {
@@ -883,6 +1572,7 @@ mod tests {
                 (0x11, LEFT_STICK),
                 (b'C', RIGHT_STICK),
             ],
+            focus_vks: vec![0x14],
             left_trigger_vk: b'Z',
             right_trigger_vk: b'X',
             move_up: b'W',
@@ -942,5 +1632,58 @@ mod tests {
         assert_eq!(parse_vk("F5"), Some(0x74));
         assert_eq!(parse_vk("NUM0"), Some(0x60));
         assert_eq!(parse_vk("0x45"), Some(0x45));
+    }
+
+    #[test]
+    fn vk_name_round_trips_with_parse_vk() {
+        for vk in [
+            b'W', b'E', b'0', b'9', 0x20, 0x10, 0x11, 0x12, 0x09, 0x0D, 0x1B, 0x08, 0x25, 0x26,
+            0x27, 0x28, 0x14, 0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x70, 0x7B, 0x60, 0x69, 0xBD,
+            0xBB, 0xBC, 0xBE, 0xBF, 0xBA, 0xDB, 0xDD, 0xDC, 0xC0, 0xDE,
+        ] {
+            let name = vk_name(vk);
+            assert_eq!(parse_vk(&name), Some(vk), "round-trip failed for {vk:#x} ({name})");
+        }
+    }
+
+    #[test]
+    fn upsert_ini_key_preserves_comments_and_deduplicates_aliases() {
+        let raw = "# User comment\n[Controls]\na = Shift\nsensitivity = 1.5\njump = Space\n";
+        let updated = upsert_ini_key(raw, "sprint", &["a"], "Ctrl");
+        assert!(updated.contains("# User comment"));
+        assert!(updated.contains("[Controls]"));
+        assert!(updated.contains("sprint = Ctrl"));
+        assert!(!updated.contains("a = Shift"));
+        assert!(updated.contains("sensitivity = 1.5"));
+        let parsed = parse_ini_text(&updated);
+        assert_eq!(parsed.get("sprint").map(String::as_str), Some("Ctrl"));
+        assert!(!parsed.contains_key("a"));
+    }
+
+    #[test]
+    fn unbound_value_clears_control_binding() {
+        let map = parse_ini_text("jump = none\nsprint = unbound\nshoot_key = none\n");
+        let b = build_bindings(&map);
+        assert!(!b.buttons.iter().any(|&(_, bit)| bit == X));
+        assert!(!b.buttons.iter().any(|&(vk, bit)| bit == A && vk == 0x10));
+        assert_eq!(b.right_trigger_vk, 0);
+    }
+
+    #[test]
+    fn focus_presses_ls_and_rs_and_mouse4_override_suppresses_default_lb() {
+        // Default: CapsLock presses LS + RS, while Mouse4 keeps default LB.
+        let def = build_bindings(&HashMap::new());
+        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&def, &[], MB_X1, false), LEFT_SHOULDER);
+
+        // Rebound to Mouse4: Mouse4 presses LS + RS only (does not also trigger LB).
+        let map = parse_ini_text("focus = Mouse4\n");
+        let b = build_bindings(&map);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, false), RIGHT_SHOULDER);
+        assert_eq!(parse_vk("Mouse4"), Some(0x05));
+        assert_eq!(parse_vk("Mouse5"), Some(0x06));
+        assert_eq!(vk_name(0x05), "Mouse4");
+        assert_eq!(vk_name(0x06), "Mouse5");
     }
 }
