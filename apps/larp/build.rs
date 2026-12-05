@@ -98,8 +98,9 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
     if let Some(size) = heap_size {
-        // The bundled DXIL validator supports metadata through 1.9.
-        command.args(["-validator-version", "1.9"]).arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+        // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
+        // 1.9, and the DXIL it emits is what every existing replacement uses.
+        command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
     }
     let run = command
         .arg(from)
