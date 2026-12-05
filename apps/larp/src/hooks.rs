@@ -108,10 +108,14 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
 /// remain unused in this pool (Issues #7 & #14).
 pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
-    let surface_64k = |sw: u32, sh: u32| -> u64 {
-        u64::from(sw.div_ceil(128)) * u64::from(sh.div_ceil(128)) * 65_536
+    ui_pool_bytes_for_layout((3840, 2160), (w, h))
+}
+
+pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -> u32 {
+    let surface_64k = |(width, height): (u32, u32)| -> u64 {
+        u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(128)) * 65_536
     };
-    let total = surface_64k(3840, 2160) * 2 + surface_64k(w, h) * 2;
+    let total = surface_64k(legacy) * 2 + surface_64k(output) * 2;
     total.next_multiple_of(2 << 20) as u32
 }
 
@@ -135,13 +139,22 @@ const SETTINGS_CAVE_LEN: usize = 59;
 /// Our code for the cave: the copy's store (as `vmovdqu`, the same store),
 /// then the three settings as Series S has them, with `output` as the output,
 /// and the jump back after the patched site.
-fn settings_cave_bytes(output: (u32, u32)) -> anyhow::Result<Vec<u8>> {
+fn settings_cave_bytes(base: usize, output: (u32, u32), legacy: (u32, u32), stage: Option<usize>) -> anyhow::Result<Vec<u8>> {
     let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
     let mut cave = Vec::with_capacity(SETTINGS_CAVE_LEN);
     cave.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
     cave.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0, 0, 0x01]); // mov byte [rsi+0x638], 1
-    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, legacy size
-    cave.extend_from_slice(&pair(3840, 2160));
+    if let Some(stage) = stage {
+        // The same aligned pair is read by the redirected UI-size references.
+        // Keeping one source of truth permits a later frame-boundary update.
+        cave.extend_from_slice(&[0x48, 0x8b, 0x05]); // mov rax, [rip + disp32]
+        let next = base + SETTINGS_CAVE as usize + cave.len() + 4;
+        let displacement = i32::try_from(stage as i64 - next as i64)?;
+        cave.extend_from_slice(&displacement.to_le_bytes());
+    } else {
+        cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, legacy size
+        cave.extend_from_slice(&pair(legacy.0, legacy.1));
+    }
     cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+0x63c], rax
     cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, output size
     cave.extend_from_slice(&pair(output.0, output.1));
@@ -163,9 +176,18 @@ fn settings_copy_bytes() -> anyhow::Result<[u8; SETTINGS_COPY_LEN]> {
     Ok(site)
 }
 
+/// Replace the allocator's `mov ecx, immediate` with a read of a mutable
+/// size. The call stub preserves flags and has the same net stack effect.
+fn ui_pool_load_stub(address: usize) -> Vec<u8> {
+    let mut code = vec![0x48, 0xb9]; // mov rcx, address
+    code.extend_from_slice(&(address as u64).to_le_bytes());
+    code.extend_from_slice(&[0x8b, 0x09, 0xc3]); // mov ecx, [rcx]; ret
+    code
+}
+
 /// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
 /// and pool together before changing the mapped image or starting title threads.
-pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32)) -> anyhow::Result<()> {
+pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
     anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
     let mode = base + 0x0615_c100;
     let scale = base + 0x028f_1e7e;
@@ -186,19 +208,35 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
         let cave = base + SETTINGS_CAVE as usize;
         let stock_copy = (copy as *const [u8; SETTINGS_COPY_LEN]).read_unaligned();
         anyhow::ensure!(blake3::hash(&stock_copy).to_hex().as_str() == STOCK_SETTINGS_COPY, "unexpected settings copy");
-        let code = settings_cave_bytes(output)?;
+        let code = settings_cave_bytes(base, output, legacy, crate::hud_virtual::stage_address())?;
         let jump = settings_copy_bytes()?;
         anyhow::ensure!((cave as *const [u8; SETTINGS_CAVE_LEN]).read_unaligned() == [0xcc; SETTINGS_CAVE_LEN], "unexpected settings padding");
         let mut new_mode = stock_mode;
         new_mode[..4].copy_from_slice(&output.0.to_le_bytes());
         new_mode[4..8].copy_from_slice(&output.1.to_le_bytes());
         let mut new_pool = stock_pool;
-        new_pool[1..].copy_from_slice(&ui_pool_bytes_for(output.0, output.1).to_le_bytes());
+        new_pool[1..].copy_from_slice(&ui_pool_bytes_for_layout(legacy, output).to_le_bytes());
         larp_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
         larp_loader::patch(copy, &stock_copy, &jump)?;
         larp_loader::patch(mode, &stock_mode, &new_mode)?;
         larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
-        larp_loader::patch(pool, &stock_pool, &new_pool)?;
+        if let Some(address) = crate::hud_virtual::pool_address() {
+            // A live resize may temporarily need the previous layout's pool.
+            // The title's assert assumes the pool is within 2 MiB of the
+            // exact current allocation, which is not true if it has grown.
+            let check = base + 0x0247_af2b;
+            let stock_check = [0x76, 0x01];
+            let oversized_ok = [0xeb, 0x01];
+            anyhow::ensure!((check as *const [u8; 2]).read_unaligned() == stock_check, "unexpected UI pool size check");
+            // SAFETY: the aligned writable word belongs to our HUD storage;
+            // the stub is installed before title threads start.
+            (address as *mut std::sync::atomic::AtomicU32)
+                .write(std::sync::atomic::AtomicU32::new(ui_pool_bytes_for_layout(legacy, output)));
+            larp_loader::call_stub(pool, &stock_pool, &ui_pool_load_stub(address))?;
+            larp_loader::patch(check, &stock_check, &oversized_ok)?;
+        } else {
+            larp_loader::patch(pool, &stock_pool, &new_pool)?;
+        }
     }
     Ok(())
 }
@@ -253,7 +291,18 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
 
 #[cfg(test)]
 mod ui_pool_tests {
-    use super::ui_pool_bytes_for;
+    use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
+
+    #[test]
+    fn settings_copy_reads_the_shared_hud_size() {
+        let base = 0x1_4000_0000usize;
+        let stage = base + 0x0800_0000;
+        let cave = settings_cave_bytes(base, (3440, 1440), (5160, 2160), Some(stage)).unwrap();
+        let load = cave.windows(3).position(|bytes| bytes == [0x48, 0x8b, 0x05]).unwrap();
+        let displacement = i32::from_le_bytes(cave[load + 3..load + 7].try_into().unwrap());
+        let next = base + SETTINGS_CAVE as usize + load + 7;
+        assert_eq!(next.checked_add_signed(displacement as isize), Some(stage));
+    }
 
     #[test]
     fn ui_pool_matches_known_console_and_1440p_sizes() {
@@ -262,6 +311,8 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
+        assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
     }
 }
 
@@ -1026,6 +1077,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    crate::hud_virtual::frame_begins();
     original(token)
 }
 
@@ -1635,12 +1687,37 @@ static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 /// The frame reset's callback that sets the sizes, as it was.
 static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
 
+/// The virtual HUD needs the frame boundary even when no external upscaler
+/// is available. Reuse an upscaler-installed hook if one already exists.
+pub fn frame_reset_for_hud(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+    if POST_FRAME_TOKEN.load(Ordering::Acquire) == 0 {
+        tracing::warn!("HUD frame reset unavailable: render frame hook was not installed");
+        return false;
+    }
+    if RESET_SIZES.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    let f = &mode.reset_sizes;
+    // SAFETY: this verified build's function is patched before title threads start.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, reset_sizes as *const () as usize, &RESET_SIZES) } {
+        Ok(()) => {
+            larp_hle::dlss::reset_hooked(base + mode.reset_request);
+            true
+        }
+        Err(e) => {
+            tracing::warn!("HUD frame reset hook at title+{:#x} not placed: {e}", f.rva);
+            false
+        }
+    }
+}
+
 /// In place of `frame_reset_cb_output_render_size()`: what the settings ask
 /// of the upscaler is taken (`larp_gpu::dlss` `resetting`), then the function
 /// itself, which asks the upscaler's pick and render size, as does every
 /// callback of the reset after it.
 extern "system" fn reset_sizes() {
     larp_hle::dlss::resetting();
+    crate::hud_virtual::resetting();
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
     let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };

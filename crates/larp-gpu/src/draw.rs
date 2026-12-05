@@ -327,6 +327,7 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    hud_radar_group: u8,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -1998,6 +1999,7 @@ impl State {
     pub(crate) fn clear(&mut self) {
         use crate::host::Reuse;
         let State {
+            hud_radar_group,
             pipeline,
             heaps,
             graphics,
@@ -2055,6 +2057,7 @@ impl State {
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        *hud_radar_group = 0;
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -6106,7 +6109,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
-            let frontend = if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
+            let hud = self.hud_viewport();
+            let frontend = hud.or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None });
+            if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
@@ -6115,6 +6120,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -6160,6 +6166,67 @@ impl State {
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
+    fn set_hud_scissors(&self, list: &HostList, viewport: D3D12_VIEWPORT) {
+        let rects: Vec<RECT> = self.scissors.iter().map(|r| RECT {
+            left: (viewport.TopLeftX + r.left as f32 * viewport.Width / 3840.0).floor() as i32,
+            right: (viewport.TopLeftX + r.right as f32 * viewport.Width / 3840.0).ceil() as i32,
+            top: (viewport.TopLeftY + r.top as f32 * viewport.Height / 2160.0).floor() as i32,
+            bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
+        }).collect();
+        scissors(list, &rects);
+    }
+
+    fn hud_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
+        if !crate::hud_layout::active() {
+            return None;
+        }
+        let &[target] = self.targets.as_slice() else { return None };
+        let resource = crate::resource::host_copy_made(target as This)?;
+        // SAFETY: the shared host copy remains live for this query.
+        let desc = unsafe { resource.texture.GetDesc() };
+        let [viewport] = self.viewports.as_slice() else { return None };
+        if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28)
+            || (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0)
+        {
+            return None;
+        }
+        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        // A stencil quad begins the radar background group. Identify its
+        // geometry as well as its shader, since menus use the same shader.
+        if pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f") {
+            self.hud_radar_group = (|| {
+                let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+                let View::Constant(address, 768) = crate::descriptor::view(*table)? else { return None };
+                let mut bytes = [0u8; 16];
+                if !crate::host::read_into(address as *const u8, &mut bytes) { return None; }
+                let x = f32::from_le_bytes(bytes[..4].try_into().ok()?);
+                let translation = f32::from_le_bytes(bytes[12..].try_into().ok()?);
+                Some((x - 0.3229167).abs() < 0.0001 && (translation + 0.97083336).abs() < 0.0001)
+            })().is_some_and(|matched| matched) as u8;
+        }
+        let minimap = (|| {
+            if !pipeline.stages.iter().any(|s| s.shader.hash == "67e814f3c3be6dac")
+                || !pipeline.stages.iter().any(|s| s.shader.hash == "46447d58f4954cd1")
+            {
+                return None;
+            }
+            let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+            let View::Shader(source, _) = crate::descriptor::view(*table)? else { return None };
+            let source = crate::resource::host_copy_made(source as This)?;
+            // SAFETY: the shared host copy remains live for this query.
+            let source = unsafe { source.texture.GetDesc() };
+            // The isolated radar surface observed in the retail Series X capture.
+            Some((source.Width, source.Height, source.Format.0) == (994, 624, 87))
+        })().unwrap_or(false);
+        let radar_group = self.hud_radar_group != 0;
+        if minimap {
+            // The adjacent clock and mouse glyph are submitted after the
+            // radar texture, until the next stencil group starts.
+            self.hud_radar_group = 2;
+        }
+        crate::hud_layout::viewport(*viewport, minimap || radar_group)
+    }
+
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
         if self.depth != 0 {
@@ -6331,11 +6398,20 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            let hud = self.hud_viewport();
+            if let Some(viewport) = hud {
+                self.set_hud_scissors(list, viewport);
+                viewports(list, &[viewport]);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            if hud.is_some() {
+                scissors(list, &self.scissors);
+                viewports(list, &self.viewports);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]

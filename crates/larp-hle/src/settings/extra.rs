@@ -37,7 +37,12 @@ const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.of
 
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
-    Start { key: "vehicle_auto_center", store: Store::Controls, values: ON_OFF, first: Some("LARP_VEHICLE_AUTO_CENTER") },
+    Start {
+        key: "vehicle_auto_center",
+        store: Store::Controls,
+        values: &[("1", "menu.choice.on"), ("auto", "menu.choice.auto"), ("0", "menu.choice.off")],
+        first: Some("LARP_VEHICLE_AUTO_CENTER"),
+    },
     Start {
         key: "sensitivity",
         store: Store::Controls,

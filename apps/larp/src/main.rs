@@ -10,6 +10,7 @@ mod copyback;
 mod heap_events;
 mod hooks;
 mod host_name;
+mod hud_virtual;
 mod inspect;
 mod mips;
 mod mods;

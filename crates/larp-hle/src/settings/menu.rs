@@ -478,11 +478,8 @@ fn act_on(s: &mut State, act: u32) {
 
 fn control_choice_count(row: ControlRow) -> usize {
     match row {
-        ControlRow::Enabled
-        | ControlRow::InvertY
-        | ControlRow::WheelInvert
-        | ControlRow::VehicleAutoCenter => 2,
-        ControlRow::ResetDefaults => 3,
+        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert => 2,
+        ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
     }
@@ -494,7 +491,11 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
         ControlRow::Sensitivity => nearest_sens_idx(mouse::look_sensitivity()),
         ControlRow::InvertY => usize::from(mouse::look_invert_y()),
         ControlRow::WheelInvert => usize::from(mouse::wheel_invert()),
-        ControlRow::VehicleAutoCenter => usize::from(mouse::vehicle_auto_center()),
+        ControlRow::VehicleAutoCenter => match mouse::vehicle_auto_center_mode() {
+            mouse::AutoCenterMode::Off => 0,
+            mouse::AutoCenterMode::Auto => 1,
+            mouse::AutoCenterMode::On => 2,
+        },
         ControlRow::ResetDefaults => 0, // 0 = cancel, 1 = Standard, 2 = Standard FPS
         ControlRow::Bind(_) => 0,
     }
@@ -502,16 +503,18 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
 
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
-        ControlRow::Enabled
-        | ControlRow::InvertY
-        | ControlRow::WheelInvert
-        | ControlRow::VehicleAutoCenter => {
+        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert => {
             if idx == 0 {
                 "off".to_owned()
             } else {
                 "on".to_owned()
             }
         }
+        ControlRow::VehicleAutoCenter => match idx {
+            0 => "off".to_owned(),
+            1 => "auto (1.5s)".to_owned(),
+            _ => "on".to_owned(),
+        },
         ControlRow::Sensitivity => format!("{:.2}", SENS_STEPS[idx.min(SENS_STEPS.len() - 1)]),
         ControlRow::ResetDefaults => match idx {
             1 => "Standard (GTA)".to_owned(),
@@ -564,11 +567,15 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             })
         }
         ControlRow::VehicleAutoCenter => {
-            let on = idx != 0;
-            mouse::set_vehicle_auto_center(on).map(|p| {
+            let mode = match idx {
+                0 => mouse::AutoCenterMode::Off,
+                1 => mouse::AutoCenterMode::Auto,
+                _ => mouse::AutoCenterMode::On,
+            };
+            mouse::set_vehicle_auto_center_mode(mode).map(|p| {
                 format!(
                     "Vehicle auto-center -> {} ({})",
-                    if on { "on" } else { "off" },
+                    mode.as_str(),
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
             })
@@ -850,9 +857,17 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
         ),
         ControlRow::VehicleAutoCenter => (
             "Vehicle auto-center",
-            on_off(mouse::vehicle_auto_center()),
-            "restart",
-            "Allow vehicle camera auto-centering while driving (takes effect on restart).",
+            match mouse::vehicle_auto_center_mode() {
+                mouse::AutoCenterMode::Off => "off".to_owned(),
+                mouse::AutoCenterMode::Auto => "auto (1.5s)".to_owned(),
+                mouse::AutoCenterMode::On => "on".to_owned(),
+            },
+            if crate::vehicle::auto_center_hook_active() {
+                "now"
+            } else {
+                "restart"
+            },
+            "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 cycles live when hooked).",
         ),
         ControlRow::Bind(i) => {
             let m = mouse::CONTROLS[i];
