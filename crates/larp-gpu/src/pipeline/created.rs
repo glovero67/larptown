@@ -40,7 +40,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -149,7 +149,7 @@ struct Noted {
     keys: HashSet<String>,
     fresh: Vec<(String, Vec<u8>)>,
     shaders: HashSet<String>,
-    fresh_shaders: Vec<(String, Vec<u8>)>,
+    fresh_shaders: Vec<(String, Arc<[u8]>)>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
 }
@@ -212,21 +212,25 @@ static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
-fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) -> std::io::Result<u64> {
-    let mut out = Vec::new();
-    if whole == 0 {
-        out.extend_from_slice(tag);
-    }
-    for (_, body) in bodies {
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        out.extend_from_slice(body);
-    }
+fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, impl AsRef<[u8]>)]) -> std::io::Result<u64> {
     let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
     file.set_len(whole)?;
-    file.seek(SeekFrom::End(0))?;
-    file.write_all(&out)?;
-    file.sync_data()?;
-    Ok(whole + out.len() as u64)
+    file.seek(SeekFrom::Start(whole))?;
+    let mut out = BufWriter::with_capacity(64 << 10, file);
+    let mut end = whole;
+    if whole == 0 {
+        out.write_all(tag)?;
+        end += tag.len() as u64;
+    }
+    for (_, body) in bodies {
+        let body = body.as_ref();
+        out.write_all(&(body.len() as u32).to_le_bytes())?;
+        out.write_all(body)?;
+        end += 4 + body.len() as u64;
+    }
+    out.flush()?;
+    out.get_ref().sync_data()?;
+    Ok(end)
 }
 
 /// Appends what was put aside and the files lack: the containers first,

@@ -93,10 +93,15 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, heap_size: Option<u32>) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+    let mut command = Command::new(dxc);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
+    if let Some(size) = heap_size {
+        // The bundled DXIL validator supports metadata through 1.9.
+        command.args(["-validator-version", "1.9"]).arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    }
+    let run = command
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -149,12 +154,20 @@ fn replacements() {
             }
             continue;
         }
-        let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-            continue;
-        }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
-            failed.push(e);
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        for (dir, wide) in [(out.clone(), false), (out.join("heap-2097152"), true)] {
+            if wide && !uses_layout {
+                continue;
+            }
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            let to = dir.join(format!("{name}.dxil"));
+            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                continue;
+            }
+            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 })) {
+                failed.push(e);
+            }
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));

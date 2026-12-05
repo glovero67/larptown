@@ -147,6 +147,8 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// Same program and interface compiled for the 2M-slot descriptor heap.
+    wide: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -180,10 +182,36 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// These portable lighting replacements embed the 1M-slot heap's null
+/// and shared-CBV slots. Use the translation on a wider heap unless a
+/// replacement compiled for that layout is available.
+fn needs_wide_lighting_variant(hash: &str) -> bool {
+    matches!(
+        hash,
+        "0873f80dd84a3c5c"
+            | "32ed072b9f845048"
+            | "3592426e3e9142d8"
+            | "36f04a4ed0ad1d9b"
+            | "b58eb3ca6ee46427"
+            | "f22a76fcb967ee59"
+            | "f607780aa8e502d0"
+    )
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    let file = files().get(&(hash.to_owned(), stage))?;
+    if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+        if let Some(wide) = file.wide.as_deref() {
+            return Some(wide);
+        }
+        if stage == "compute" && needs_wide_lighting_variant(hash) {
+            tracing::debug!(hash, "shader replacement: using the translation for the wide view heap");
+            return None;
+        }
+    }
+    Some(file)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -242,9 +270,17 @@ fn folder() -> Result<PathBuf, String> {
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
+    // Profiles can keep the translated game shaders for replacements that
+    // are incompatible with their host descriptor layout.
+    let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
+    let native: std::collections::HashSet<_> = native.split_ascii_whitespace().collect();
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    paths.retain(|path| {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash))
+    });
     paths.sort();
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
@@ -310,6 +346,25 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         if let Err(why) = declared {
             refused += 1;
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
+        }
+    }
+    // A wide variant inherits the portable file's interface and structure views.
+    // Only installed replacements qualify, so removing one also removes its variant.
+    for file in files.values_mut() {
+        let path = dir.join("heap-2097152").join(file.path.file_name().expect("loaded from the folder"));
+        if path.is_file() {
+            match load(&path) {
+                Ok((_, mut wide)) => {
+                    wide.views.clone_from(&file.views);
+                    wide.interface.clone_from(&file.interface);
+                    wide.heap = file.heap;
+                    file.wide = Some(Box::new(wide));
+                }
+                Err(why) => {
+                    refused += 1;
+                    tracing::warn!(file = %path.display(), "wide shader replacement refused: {why}");
+                }
+            }
         }
     }
     REFUSED.fetch_add(refused, Relaxed);
@@ -467,6 +522,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         views: Vec::new(),
         heap: false,
         interface: None,
+        wide: None,
     };
     Ok(((hash, stage), file))
 }
