@@ -113,9 +113,10 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
+        /// The console model the title sees (device type, memory). Without
+        /// it, the one chosen in the settings menu, else Series X.
+        #[arg(long, value_enum)]
+        console: Option<Console>,
         /// The title's budget for streamed memory (texture levels and
         /// geometry) in MB, in place of the one it sets for the console it
         /// sees: for a card with less memory than that console. Lower
@@ -160,7 +161,7 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
@@ -213,6 +214,9 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // The start options chosen in the settings menu, where the
+            // environment and the command line leave them.
+            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if execute {
                 // Before anything that can pull a mod in (see `host_name::apply`).
                 let host = host_name::apply();

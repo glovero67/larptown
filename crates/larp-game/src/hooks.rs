@@ -1109,6 +1109,71 @@ pub struct Speech {
     pub prepare_with_dsp: Function,
 }
 
+/// The audio mixer's lock leak, and the title's mode without an audio
+/// output (`apps/larp` `hooks.rs` `audio_mix_unlock`).
+///
+/// `aud_mix_output_streams_q(manager, params)` (title+0x526_7720) takes
+/// the stream manager's lock (`manager+0`, a recursive lock of the title's)
+/// and, when the manager has no output stream (`manager+0x52C` is 0),
+/// returns at once without giving it back. It is the engine's vtable
+/// +0x80 (`aud_engine_mix_q`, title+0x526_7350), which every engine update
+/// (`aud_engine_update_q`, title+0x6D_8DA0, run on a job worker) calls
+/// last; the output setup also calls it to prefill, once the streams
+/// exist. The manager has no stream when the title's setup of the default
+/// playback device failed (`aud_engine_init_devices_q`, title+0x43A_EA20:
+/// the endpoint enumeration, then `ISpatialAudioClient` and its render
+/// stream, all the host's own COM): the engine then runs in its mode
+/// without an output (`aud_engine_set_no_output_q(engine, on)`,
+/// title+0x5A6_5430, `engine+0x3CDF9`). Its first update leaves the lock
+/// held by the job worker, the audio thread (title+0x1E9_5040) waits for it
+/// forever on its next pass, nothing empties the effect command buffers the
+/// game thread fills each tick, and the title breaks in
+/// `aud_cmdbuf_write_q` (title+0x4DC_BC9D) once one is full, about 15 s in
+/// (frame 82). On the console the setup does not fail, so the path is not
+/// taken. The early return is pointed at the function's own unlocking
+/// exit, which ends the same way otherwise: the title then runs, without
+/// sound, and the layer says so when it enters that mode. Whether sound
+/// comes back is up to the title: its recovery thread (title+0x1DA_8740)
+/// sets the outputs up again on a device change and leaves the mode when
+/// the setup had failed at init; entered from the audio loop (no render
+/// endpoint), nothing seen leaves it until the title restarts. The mode is
+/// also the engine's vtable +0x10, so a virtual call elsewhere would reach
+/// the hook too; none was found.
+///
+/// Seen on one PC on its first runs, with the default playback device's
+/// spatial sound never set; after it was set once (Windows Sonic for
+/// Headphones, then Off again) the setup succeeded every time. Which call
+/// failed is not known.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioMixUnlock {
+    /// Offset in the image of the early return's `je rel32` (after the
+    /// lock and `cmp dword [rdi+52Ch], 0`), with its bytes.
+    pub rva: usize,
+    pub bytes: [u8; 6],
+    /// Offset in the image of the function's unlocking exit (`mov rcx,
+    /// rdi`, the epilogue, `vzeroupper` and a jump to the unlock; `rdi`
+    /// holds the manager from before the lock on), with all its bytes. The
+    /// early return's epilogue is the same but for the unlock, so the frame
+    /// is as the exit expects it.
+    pub tail: usize,
+    pub tail_bytes: [u8; 30],
+    /// `aud_engine_set_no_output_q(engine, on)`: `on` (dl) 1 when the
+    /// title gives up on an output, 0 when it has one again; hooked to say
+    /// so, every register kept.
+    pub no_output: Function,
+}
+
+impl AudioMixUnlock {
+    /// The `je rel32` that goes to [`Self::tail`] in place of
+    /// [`Self::bytes`]; `None` if the distance does not fit.
+    pub fn patched(&self) -> Option<[u8; 6]> {
+        let rel = i32::try_from(self.tail as i64 - (self.rva as i64 + 6)).ok()?;
+        let mut code = [0x0F, 0x84, 0, 0, 0, 0];
+        code[2..].copy_from_slice(&rel.to_le_bytes());
+        Some(code)
+    }
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1190,6 +1255,7 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
+    pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -1875,6 +1941,20 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
+    audio_mix_unlock: Some(AudioMixUnlock {
+        // je title+0x526_7CFB (the epilogue and ret that skip the unlock).
+        rva: 0x526_7747,
+        bytes: [0x0F, 0x84, 0xAE, 0x05, 0x00, 0x00],
+        // mov rcx, rdi; add rsp, 468h; pop rbx, rbp, rdi, rsi, r12, r13,
+        // r14, r15; vzeroupper; jmp title+0x4D9_DAB0 (the unlock).
+        tail: 0x526_7C7F,
+        tail_bytes: [
+            0x48, 0x89, 0xF9, 0x48, 0x81, 0xC4, 0x68, 0x04, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5D,
+            0x41, 0x5E, 0x41, 0x5F, 0xC5, 0xF8, 0x77, 0xE9, 0x13, 0x5E, 0xB3, 0xFF,
+        ],
+        // push rsi, rdi, rbx; sub rsp, 20h.
+        no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
@@ -1907,4 +1987,30 @@ pub struct FirstPerson {
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The early return's `je` is retargeted from the plain epilogue to the
+    /// unlocking exit, and nothing else about the instruction changes.
+    #[test]
+    fn the_audio_mix_early_return_goes_to_the_unlocking_exit() {
+        for h in HOOKS {
+            let Some(p) = h.audio_mix_unlock else { continue };
+            let next = p.rva as i64 + 6;
+            let old = i32::from_le_bytes(p.bytes[2..].try_into().unwrap()) as i64;
+            assert_eq!(p.bytes[..2], [0x0F, 0x84], "a je rel32");
+            assert!(next + old > p.tail as i64, "the plain epilogue follows the unlocking exit");
+            let new = p.patched().expect("in reach");
+            assert_eq!(new[..2], [0x0F, 0x84]);
+            let rel = i32::from_le_bytes(new[2..].try_into().unwrap()) as i64;
+            assert_eq!(next + rel, p.tail as i64);
+        }
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.audio_mix_unlock)
+            .expect("the build's entry");
+        assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
 }
