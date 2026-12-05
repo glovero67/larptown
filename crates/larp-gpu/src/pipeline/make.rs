@@ -57,6 +57,11 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
+    /// A budgeted wait already dropped a draw or dispatch with this
+    /// pipeline: never budget-drop it again (`ready` waits in full), so a
+    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
+    /// per pipeline, not forever (#335).
+    dropped_once: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -81,6 +86,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
+            dropped_once: AtomicBool::new(false),
             base: None,
         }
     }
@@ -99,6 +105,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
+            dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -340,9 +347,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         if !p.lasting()
+            && !p.dropped_once.load(Ordering::Relaxed)
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
+            if p.made.get().is_none() {
+                // This pipeline has now lost a draw to the budget once;
+                // the next ask waits in full (below), so an unknown
+                // one-time draw can only be lost once, never forever.
+                p.dropped_once.store(true, Ordering::Relaxed);
+            }
         } else if waits_for_all() {
             wait_for(p, frame);
         } else {
