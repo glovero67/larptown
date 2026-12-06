@@ -386,6 +386,21 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let first = translate_for_host(container);
+    // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program
+    // that does not translate for 64 lanes is translated once more with the forms for 32
+    // lanes, the ones tested on NVIDIA. Every program that translates stays as it was.
+    if matches!(first, Err(ShaderError::Unsupported { .. })) && lower::host_runs_wave64() && !host_uses_wave32() {
+        if let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container)) {
+            return Ok(shader);
+        }
+    }
+    first
+}
+
+/// [`translate`] with the forms of the host's wave size (or those [`lower::with_forced_wave32`]
+/// asks for).
+fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
@@ -731,6 +746,26 @@ fn emit_forms(
         }
     }
     let original = emit_program(c, native, p, st, io, res);
+    // A console wave64 compute program on a host that runs the console's waves (64 lanes,
+    // AMD) refused where not every lane runs: once more without its early-outs, then
+    // without its skips, as the 32-lane forms below do. Only for programs that do not
+    // translate otherwise; every other program's translation stays as it was.
+    if !host_uses_wave32()
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
+    {
+        for form in [ir::without_early_outs(p), ir::without_skips(p, false), ir::without_skips(p, true)] {
+            let Some(p) = form else { continue };
+            let Ok(st) = structure::structure(&p) else { continue };
+            let Ok(io) = io::raise(&p, native) else { continue };
+            let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else { continue };
+            let again = emit_program(c, native, &p, &st, &io, &res);
+            if again.is_ok() {
+                return again.map(|(shader, _)| shader);
+            }
+        }
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
