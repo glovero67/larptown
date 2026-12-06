@@ -418,8 +418,7 @@ fn display_choice(target: Target, text: &str) -> String {
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
-        // The menu's line for Anti-Lag 2 comes with its status text.
-        Target::AntiLag2 => String::new(),
+        Target::AntiLag2 => larp_gpu::antilag::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),

@@ -400,6 +400,8 @@
     "setting.weapon_max_texture_quality.label": "武器紋理上限",
     "setting.world_height_shadow_quality.about": "世界高度圖陰影品質。",
     "setting.world_height_shadow_quality.label": "高度圖陰影品質",
+    "status.antilag2_frame_generation": "幀生成執行時關閉。",
+    "status.antilag2_next_tick": "將在遊戲下一個 tick 提交給驅動程式。",
     "status.dlss_answers": "DLSS 運作中。",
     "status.exposure_active": "已啟用：{0} EV（{1}x 線性亮度）。",
     "status.ditto_answers": "DittoSR 已回應。",

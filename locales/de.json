@@ -400,6 +400,8 @@
     "setting.weapon_max_texture_quality.label": "Waffen-Texturen",
     "setting.world_height_shadow_quality.about": "Qualität der Welt-Höhenkarten-Schatten.",
     "setting.world_height_shadow_quality.label": "Höhenkarten-Schatten",
+    "status.antilag2_frame_generation": "Aus, solange die Frame-Erzeugung läuft.",
+    "status.antilag2_next_tick": "Wird beim nächsten Spiel-Tick an den Treiber übergeben.",
     "status.dlss_answers": "DLSS aktiv.",
     "status.exposure_active": "Aktiv: {0} EV ({1}x lineare Helligkeit).",
     "status.ditto_answers": "DittoSR antwortet.",

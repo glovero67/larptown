@@ -400,6 +400,8 @@
     "setting.weapon_max_texture_quality.label": "Textures armes",
     "setting.world_height_shadow_quality.about": "Qualité des ombres de carte de hauteur.",
     "setting.world_height_shadow_quality.label": "Ombres relief monde",
+    "status.antilag2_frame_generation": "Désactivé pendant la génération d'images.",
+    "status.antilag2_next_tick": "Transmis au pilote au prochain tick du jeu.",
     "status.dlss_answers": "DLSS actif.",
     "status.exposure_active": "Actif : {0} EV ({1}x luminosité linéaire).",
     "status.ditto_answers": "DittoSR répond.",

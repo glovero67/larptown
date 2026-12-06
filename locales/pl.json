@@ -400,6 +400,8 @@
     "setting.weapon_max_texture_quality.label": "Tekstury broni",
     "setting.world_height_shadow_quality.about": "Jakość cieni mapy wysokości świata.",
     "setting.world_height_shadow_quality.label": "Cienie mapy wys.",
+    "status.antilag2_frame_generation": "Wyłączone podczas generowania klatek.",
+    "status.antilag2_next_tick": "Zostanie przekazane sterownikowi przy następnym ticku gry.",
     "status.dlss_answers": "DLSS aktywny.",
     "status.exposure_active": "Aktywne: {0} EV ({1}x jasność liniowa).",
     "status.ditto_answers": "DittoSR odpowiada.",

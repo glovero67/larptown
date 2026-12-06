@@ -128,6 +128,25 @@ pub fn set(on: bool) {
     WANTED.store(on, Relaxed);
 }
 
+/// For the settings menu: how Anti-Lag 2 stands now. Empty while it runs;
+/// otherwise why it cannot, or where the last change went.
+pub fn status() -> String {
+    if !wanted() {
+        return String::new();
+    }
+    // The driver's absence first: frame generation stopping would not help.
+    if let Some(Err(why)) = API.get() {
+        return larp_core::i18n::format("status.not_there", &[why]);
+    }
+    if fg_enabled() {
+        return larp_core::i18n::text("status.antilag2_frame_generation").to_owned();
+    }
+    match API.get() {
+        Some(Ok(_)) if GIVEN.load(Relaxed) == MODE_ON => String::new(),
+        _ => larp_core::i18n::text("status.antilag2_next_tick").to_owned(),
+    }
+}
+
 pub(crate) fn should_run(wanted: bool, fg_enabled: bool) -> bool {
     wanted && !fg_enabled
 }
@@ -242,9 +261,9 @@ pub fn tick_start() {
         SAID.call_once(|| tracing::warn!(?hr, run, "Anti-Lag 2: the driver refused a tick's update (said once)"));
     } else if given != NONE && run != (given == MODE_ON) {
         if wanted != ASKED.load(Relaxed) {
-            tracing::info!(on = run, "Anti-Lag 2 {}", if run { "on" } else { "off" });
+            tracing::info!("Anti-Lag 2 {}", if run { "on" } else { "off" });
         } else {
-            tracing::info!(on = run, "Anti-Lag 2: frame generation {}", if run { "stopped, on again" } else { "started, off" });
+            tracing::info!("Anti-Lag 2: frame generation {}", if run { "stopped, on again" } else { "started, off" });
         }
     }
     ASKED.store(wanted, Relaxed);

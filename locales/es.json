@@ -400,6 +400,8 @@
     "setting.weapon_max_texture_quality.label": "Límite de textura de armas",
     "setting.world_height_shadow_quality.about": "Calidad de las sombras del mapa de alturas del mundo.",
     "setting.world_height_shadow_quality.label": "Sombras del mapa de alturas",
+    "status.antilag2_frame_generation": "Desactivado mientras se generan fotogramas.",
+    "status.antilag2_next_tick": "Se da al controlador en el próximo tick del juego.",
     "status.ditto_answers": "DittoSR responde.",
     "status.ditto_version_answers": "{0} responde.",
     "status.dlss_answers": "DLSS responde.",

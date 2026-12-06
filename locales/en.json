@@ -400,6 +400,8 @@
     "setting.weapon_max_texture_quality.label": "Weapon texture limit",
     "setting.world_height_shadow_quality.about": "Quality of the world height-map shadows.",
     "setting.world_height_shadow_quality.label": "Height-map shadow quality",
+    "status.antilag2_frame_generation": "Off while frame generation runs.",
+    "status.antilag2_next_tick": "Given to the driver at the title's next game tick.",
     "status.ditto_answers": "DittoSR answers.",
     "status.ditto_version_answers": "{0} answers.",
     "status.dlss_answers": "DLSS answers.",

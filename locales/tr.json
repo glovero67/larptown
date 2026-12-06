@@ -400,6 +400,8 @@
     "setting.weapon_max_texture_quality.label": "Silah doku sınırı",
     "setting.world_height_shadow_quality.about": "Dünya yükseklik haritası gölge kalitesi.",
     "setting.world_height_shadow_quality.label": "Yükseklik gölgeleri",
+    "status.antilag2_frame_generation": "Kare oluşturma çalışırken kapalı.",
+    "status.antilag2_next_tick": "Sonraki oyun tick'inde sürücüye iletilecek.",
     "status.dlss_answers": "DLSS etkin.",
     "status.exposure_active": "Etkin: {0} EV ({1}x doğrusal parlaklık).",
     "status.ditto_answers": "DittoSR yanıt veriyor.",

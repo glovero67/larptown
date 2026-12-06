@@ -400,6 +400,8 @@
     "setting.weapon_max_texture_quality.label": "Limite de textura de armas",
     "setting.world_height_shadow_quality.about": "Qualidade das sombras do mapa de altura do mundo.",
     "setting.world_height_shadow_quality.label": "Qualidade sombra do relevo",
+    "status.antilag2_frame_generation": "Desligado enquanto a geração de quadros roda.",
+    "status.antilag2_next_tick": "Será entregue ao driver no próximo tick do jogo.",
     "status.dlss_answers": "DLSS responde.",
     "status.exposure_active": "Ativa: {0} EV ({1}x brilho linear).",
     "status.ditto_answers": "DittoSR responde.",
