@@ -1656,18 +1656,52 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod low_window_tests {
     use super::*;
+    use windows_sys::Win32::System::Memory::VirtualQuery;
+
+    const MEM_FREE: u32 = 0x1_0000;
+
+    fn region(at: usize) -> MEMORY_BASIC_INFORMATION {
+        // SAFETY: plain data, filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: query metadata only, into a full-sized local buffer.
+        assert_ne!(unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) }, 0);
+        info
+    }
 
     /// The kept stretch hands the title's heap one placeholder of its size
-    /// below 4 GiB, once.
+    /// below 4 GiB, once: split off its front (185 MB, the title's heap),
+    /// whole (an exact fit), or not at all and let go (one that does not
+    /// fit). The cases share the one kept stretch, so they run in turn.
+    /// (The boundary cases are christopear's, from the review of the pull
+    /// request.)
     #[test]
     fn the_title_heap_is_split_off_the_kept_stretch() {
-        let size = 185 * MIB;
-        reserve_low_window();
-        let at = take_low_window(size, 64 << 10);
-        assert!(!at.is_null());
-        assert!(at as usize + size <= 1 << 32);
-        assert!(take_low_window(size, 0).is_null());
-        // SAFETY: the placeholder just handed out.
-        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+        let window = low_window_bytes();
+        for size in [185 * MIB, window, window + MIB] {
+            reserve_low_window();
+            let (base, len) = LOW_WINDOW
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("a stretch below 4 GiB to keep");
+            assert!(base + len <= 1 << 32);
+            let at = take_low_window(size, 64 << 10);
+            // Taken once, handed out or let go.
+            assert!(LOW_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+            assert!(take_low_window(size, 0).is_null());
+            if size <= len {
+                assert_eq!(at as usize, base);
+                assert_eq!(region(base).RegionSize, size);
+                assert_eq!(region(base).State, MEM_RESERVE);
+                if size < len {
+                    // The rest of the stretch is free again.
+                    assert_eq!(region(base + size).State, MEM_FREE);
+                }
+                // SAFETY: the placeholder just handed out.
+                assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+            } else {
+                assert!(at.is_null());
+            }
+            assert_eq!(region(base).State, MEM_FREE);
+        }
     }
 }
