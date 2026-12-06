@@ -199,9 +199,9 @@ struct Card {
 }
 
 /// Small title buffers' copies (under [`CARD_LEAST`]), alive
-/// (they stay in the PC's memory). Then per frame line (taken): 1/2 copies
-/// asked for (bound, or brought up to date) in the card's memory and in
-/// the PC's only.
+/// (they stay in the PC's memory). Then, since the frame-rate line that
+/// last logged them (it takes them): 1/2 copies asked for (bound, or brought
+/// up to date) in the card's memory and in the PC's only.
 pub(crate) static SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Since the last frame line, why `Shadow::merge_under_writes` asked for
