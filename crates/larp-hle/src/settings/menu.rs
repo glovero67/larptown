@@ -540,7 +540,7 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
         },
         ControlRow::Sensitivity => format!("{:.2}", SENS_STEPS[idx.min(SENS_STEPS.len() - 1)]),
         ControlRow::ResetDefaults => match idx {
-            1 => "Standard (GTA)".to_owned(),
+            1 => "Standard PC".to_owned(),
             2 => "Standard FPS".to_owned(),
             _ => "cancel".to_owned(),
         },
@@ -635,7 +635,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::ResetDefaults => match idx {
             1 => mouse::reset_defaults().map(|p| {
                 format!(
-                    "Reset all controls to GTA Standard PC defaults ({}).",
+                    "Reset all controls to Standard PC defaults ({}).",
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
             }),
@@ -899,7 +899,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             "Controls profile",
             mouse::profile().label().to_owned(),
             "preset",
-            "GTA 6 = the built-in layout, GTA 5 = the GTA V PC layout. Picking one replaces every binding; changing even one binding turns it into Custom.",
+            "Modern PC = the built-in layout, Classic PC = traditional PC action layout. Picking one replaces every binding; changing even one binding turns it into Custom.",
         ),
         ControlRow::Enabled => (
             "Mouse & keyboard",
@@ -961,7 +961,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             "Reset / Preset",
             "choose...".to_owned(),
             "action",
-            "Reset to GTA Standard PC defaults or apply Standard FPS preset (crouch=Shift, sprint=Ctrl).",
+            "Reset to Standard PC defaults or apply Standard FPS preset (crouch=Shift, sprint=Ctrl).",
         ),
     }
 }

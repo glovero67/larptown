@@ -53,7 +53,7 @@ const CAM_DOMINANT_DIRECTOR: usize = 0x098c_14e8;
 const CAM_DIR_RENDER_STATE_OFF: u64 = 0x258;
 const CAM_DIR_PAUSED_OFF: u64 = 0x25e;
 /// In `auto` mode, hold the vehicle camera free for 1.5 s after mouse motion,
-/// then let the title smoothly auto-center behind the vehicle (GTA V PC feel).
+/// then let the title smoothly auto-center behind the vehicle.
 const AUTO_CENTER_IDLE_DELAY_US: u64 = 1_500_000;
 
 const ENTITY_TYPE_VEHICLE: u8 = 2;
@@ -423,7 +423,7 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
     }
 }
 
-/// Returns `true` when GTA VI's Cinematic Camera (or another non-gameplay camera
+/// Returns `true` when the title's Cinematic Camera (or another non-gameplay camera
 /// director) is rendering (`0x144e747b0`, `0x1420096c3`, `0x14123ede3`).
 pub fn is_cinematic_camera_active() -> bool {
     static LAST: AtomicBool = AtomicBool::new(false);

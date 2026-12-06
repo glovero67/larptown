@@ -4,9 +4,11 @@
 //! - Mouse buttons: LMB = Right Trigger (Shoot/Gas), RMB = Left Trigger (Aim/Brake),
 //!   MMB = Right Stick Click, XButton1 = LB, XButton2 = RB
 //! - Scroll wheel (`WM_MOUSEWHEEL`) for weapon/radio cycling (`LARP_WHEEL_SENS`, `LARP_WHEEL_SCROLL_INVERT`)
-//! - Natural PC GTA keybinds + customizable `controls.ini` beside `larp`
+//! - Natural PC action-game keybinds + customizable `controls.ini` beside `larp`
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
 //!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
+//! - While captured, the OS cursor is centre-locked (`ClipCursor` 1×1) so relative
+//!   Raw Input look does not stall at the window edges (#1063)
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes
 
@@ -87,7 +89,7 @@ pub enum AutoCenterMode {
     /// Stock title behavior: auto-center vehicle camera normally.
     #[default]
     On = 0,
-    /// Hold camera free for 1.5 s after mouse motion, then auto-center smoothly (GTA V PC feel).
+    /// Hold camera free for 1.5 s after mouse motion, then auto-center smoothly.
     Auto = 1,
     /// Never auto-center vehicle camera while in a vehicle.
     Off = 2,
@@ -554,6 +556,31 @@ fn parse_ini_text(text: &str) -> HashMap<String, String> {
     custom
 }
 
+/// The text of the `controls.ini` at `path`, or none when it cannot be read:
+/// UTF-16 by its byte order mark (LE or BE), else UTF-8 with any byte that
+/// is not (a code page's accented letter in a comment) replaced. The keys
+/// and values are ASCII, so no binding is lost to the encoding.
+fn read_controls(path: &Path) -> Option<String> {
+    std::fs::read(path)
+        .ok()
+        .map(|bytes| decode_controls(&bytes))
+}
+
+/// A `controls.ini`'s bytes as text, as [`read_controls`] decodes them.
+pub(crate) fn decode_controls(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
+        let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
+        char::decode_utf16(words)
+            .map(|c| c.unwrap_or('\u{FFFD}'))
+            .collect()
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
     // `gameinput::host::keys()` intentionally omits generic VK_SHIFT/CONTROL/MENU
     // (0x10..=0x12) and reports left/right virtual keys (0xA0..=0xA5) instead.
@@ -830,7 +857,7 @@ fn store() -> &'static Mutex<LiveStore> {
         let mut tried: Vec<String> = Vec::new();
         for path in &candidates {
             tried.push(path.display().to_string());
-            if let Ok(text) = std::fs::read_to_string(path) {
+            if let Some(text) = read_controls(path) {
                 custom = parse_ini_text(&text);
                 raw_text = text;
                 loaded_path = Some(path.clone());
@@ -1147,39 +1174,39 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
 
 /// A set of key & mouse bindings the F10 Controls tab can switch between.
 ///
-/// `Gta6` is the built-in layout (a file without binding keys); `Gta5` is the
-/// GTA V PC layout (`GTA5_PRESET`); `Custom` is whatever the file says, and is
-/// what any single rebind, clear or hand-edit turns the profile into.
+/// `Modern` is the built-in layout (a file without binding keys); `Classic` is the
+/// classic PC action-game layout (`CLASSIC_PRESET`); `Custom` is whatever the file
+/// says, and is what any single rebind, clear or hand-edit turns the profile into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Profile {
-    Gta6,
-    Gta5,
+    Modern,
+    Classic,
     Custom,
 }
 
 impl Profile {
-    pub(crate) const ALL: [Profile; 3] = [Profile::Gta6, Profile::Gta5, Profile::Custom];
+    pub(crate) const ALL: [Profile; 3] = [Profile::Modern, Profile::Classic, Profile::Custom];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Profile::Gta6 => "gta6",
-            Profile::Gta5 => "gta5",
+            Profile::Modern => "modern",
+            Profile::Classic => "classic",
             Profile::Custom => "custom",
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Profile::Gta6 => "GTA 6 (default)",
-            Profile::Gta5 => "GTA 5",
+            Profile::Modern => "Modern PC (default)",
+            Profile::Classic => "Classic PC",
             Profile::Custom => "Custom",
         }
     }
 
     fn parse(text: &str) -> Option<Profile> {
         match text.trim().to_ascii_lowercase().as_str() {
-            "gta6" | "default" | "gta 6" => Some(Profile::Gta6),
-            "gta5" | "gta 5" | "gtav" => Some(Profile::Gta5),
+            "modern" | "default" => Some(Profile::Modern),
+            "classic" => Some(Profile::Classic),
             "custom" => Some(Profile::Custom),
             _ => None,
         }
@@ -1189,19 +1216,19 @@ impl Profile {
     /// not list is unbound from the file, i.e. at the built-in default).
     fn preset(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Profile::Gta5 => GTA5_PRESET,
-            Profile::Gta6 | Profile::Custom => &[],
+            Profile::Classic => CLASSIC_PRESET,
+            Profile::Modern | Profile::Custom => &[],
         }
     }
 }
 
-/// The GTA V *PC* layout, mapped onto this game's Default pad scheme.
+/// The Classic PC layout, mapped onto the title's Default pad scheme.
 ///
-/// `controls.ini` names still follow the pad buttons (`sprint` is Xbox A, …).
-/// In GTA 6 Default, those buttons do other jobs than in GTA V (A jumps, L3
-/// sprints, B crouches, X is melee, Y interacts). This table therefore binds
-/// the familiar PC keys to the ini names that emit the *right pad button*.
-const GTA5_PRESET: &[(&str, &str)] = &[
+/// `controls.ini` names follow the pad buttons (`sprint` is Xbox A, ...).
+/// Under the title's Default pad scheme those buttons perform different actions
+/// (A jumps, L3 sprints, B crouches, X is melee, Y interacts). This table binds
+/// traditional PC keys to the ini names that emit the matching pad button.
+const CLASSIC_PRESET: &[(&str, &str)] = &[
     ("move_up", "W"),
     ("move_down", "S"),
     ("move_left", "A"),
@@ -1279,8 +1306,8 @@ fn remove_ini_keys(text: &str, names: &[&str]) -> String {
 
 /// The profile a file's entries stand for. `profile = ...` is believed only
 /// while the bindings still match it; a file without the key (every file
-/// from before profiles) is the GTA 6 default when it binds nothing, GTA 5
-/// when it holds exactly that layout, and Custom otherwise.
+/// from before profiles) is the Modern PC default when it binds nothing,
+/// Classic PC when it holds exactly that layout, and Custom otherwise.
 fn infer_profile(entries: &HashMap<String, String>) -> Profile {
     let effective = build_bindings(entries);
     let matches = |p: Profile| {
@@ -1300,7 +1327,7 @@ fn infer_profile(entries: &HashMap<String, String>) -> Profile {
                 Profile::Custom
             }
         }
-        None => [Profile::Gta6, Profile::Gta5]
+        None => [Profile::Modern, Profile::Classic]
             .into_iter()
             .find(|&p| matches(p))
             .unwrap_or(Profile::Custom),
@@ -1378,7 +1405,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.wheel_invert = false;
         s.vehicle_auto_center = AutoCenterMode::On;
         s.enabled = controls_mode() != ControlsMode::Pad;
-        set_profile_entry(s, Profile::Gta6);
+        set_profile_entry(s, Profile::Modern);
     })
 }
 
@@ -1593,28 +1620,47 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
+/// Pins the OS cursor to a 1×1 clip at the client centre while captured.
+/// Full-client `ClipCursor` lets the pointer ride the edges and stalls relative
+/// Raw Input deltas; centre-lock matches Darner/FPS relative-mouse behaviour (#1063).
+#[cfg(windows)]
+fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, SetCursorPos};
+    unsafe {
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            return;
+        }
+        let mut center = POINT {
+            x: (rc.left + rc.right) / 2,
+            y: (rc.top + rc.bottom) / 2,
+        };
+        ClientToScreen(hwnd, &mut center);
+        let _ = SetCursorPos(center.x, center.y);
+        let clip = RECT {
+            left: center.x,
+            top: center.y,
+            right: center.x + 1,
+            bottom: center.y + 1,
+        };
+        ClipCursor(&clip);
+    }
+}
+
 #[cfg(windows)]
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
-    use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, ShowCursor};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, ShowCursor};
     let prev = CAPTURED.swap(capture, Ordering::Relaxed);
     if prev == capture {
         return;
     }
     unsafe {
         if capture {
-            let mut rc = RECT::default();
-            if GetClientRect(hwnd, &mut rc) != 0 {
-                let mut tl = windows_sys::Win32::Foundation::POINT { x: rc.left, y: rc.top };
-                let mut br = windows_sys::Win32::Foundation::POINT { x: rc.right, y: rc.bottom };
-                ClientToScreen(hwnd, &mut tl);
-                ClientToScreen(hwnd, &mut br);
-                let clip = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
-                ClipCursor(&clip);
-            }
+            clip_cursor_to_client_center(hwnd);
             while ShowCursor(0) >= 0 {}
-            tracing::debug!("mouse: captured for camera look");
+            tracing::debug!("mouse: captured for camera look (centre-locked)");
         } else {
             ClipCursor(std::ptr::null());
             while ShowCursor(1) < 0 {}
@@ -1693,6 +1739,12 @@ pub fn handle_window_message(
     }
 
     match message {
+        wm::WM_SIZE | wm::WM_MOVE => {
+            if CAPTURED.load(Ordering::Relaxed) {
+                clip_cursor_to_client_center(hwnd);
+            }
+            false
+        }
         wm::WM_KILLFOCUS => {
             MAP_RELEASED.store(false, Ordering::Relaxed);
             crate::mapmouse::on_focus_lost();
@@ -1704,6 +1756,8 @@ pub fn handle_window_message(
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
+            } else if CAPTURED.load(Ordering::Relaxed) {
+                clip_cursor_to_client_center(hwnd);
             }
             false
         }
@@ -2228,6 +2282,31 @@ mod tests {
         assert_eq!(map.get("sprint").map(String::as_str), Some("LSHIFT"));
     }
 
+    /// A controls.ini in UTF-16 (PowerShell 5's `>` and `Out-File`, Notepad's
+    /// "Unicode") or in a code page (an accented comment saved as ANSI) is
+    /// read, not skipped as if there were none.
+    #[test]
+    fn a_controls_ini_that_is_not_utf8_is_read() {
+        let dir = std::env::temp_dir().join(format!("larp-controls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let text = "jump = E\r\nsensitivity = 2\r\n";
+        let mut le = vec![0xFF, 0xFE];
+        le.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut be = vec![0xFE, 0xFF];
+        be.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        let ansi = b"; touche \xE9\r\njump = E\r\nsensitivity = 2\r\n".to_vec();
+        for (name, bytes) in [("le.ini", le), ("be.ini", be), ("ansi.ini", ansi)] {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).expect("the file written");
+            let map = parse_ini_text(&read_controls(&path).unwrap_or_default());
+            let value = |key: &str| map.get(key).cloned();
+            assert_eq!(value("jump").as_deref(), Some("E"), "{name}");
+            assert_eq!(value("sensitivity").as_deref(), Some("2"), "{name}");
+        }
+        assert_eq!(read_controls(&dir.join("missing.ini")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn reset_controls_text_preserves_keyboard_driving_on_and_off() {
         for (enabled, expected) in [(false, "0"), (true, "1")] {
@@ -2257,28 +2336,28 @@ mod tests {
 
     #[test]
     fn profile_of_a_file_without_the_key_keeps_existing_files_working() {
-        // No file / no binding keys: the built-in GTA 6 default.
-        assert_eq!(infer_profile(&parse_ini_text("sensitivity = 2.0\n")), Profile::Gta6);
+        // No file / no binding keys: the built-in Modern PC default.
+        assert_eq!(infer_profile(&parse_ini_text("sensitivity = 2.0\n")), Profile::Modern);
         // Bindings from before profiles: Custom, nothing is rewritten.
         assert_eq!(infer_profile(&parse_ini_text("sprint = Ctrl\n")), Profile::Custom);
-        // A file that holds exactly the GTA 5 layout is recognised as it.
-        assert_eq!(infer_profile(&preset_map(Profile::Gta5)), Profile::Gta5);
+        // A file that holds exactly the Classic PC layout is recognised as it.
+        assert_eq!(infer_profile(&preset_map(Profile::Classic)), Profile::Classic);
     }
 
     #[test]
     fn profile_key_is_believed_only_while_bindings_match() {
-        let mut gta5 = preset_map(Profile::Gta5);
-        gta5.insert("profile".to_owned(), "gta5".to_owned());
-        assert_eq!(infer_profile(&gta5), Profile::Gta5);
-        gta5.insert("jump".to_owned(), "J".to_owned());
-        assert_eq!(infer_profile(&gta5), Profile::Custom, "one edited binding");
-        let mut gta6 = HashMap::new();
-        gta6.insert("profile".to_owned(), "gta6".to_owned());
-        assert_eq!(infer_profile(&gta6), Profile::Gta6);
-        gta6.insert("sprint".to_owned(), "Ctrl".to_owned());
-        assert_eq!(infer_profile(&gta6), Profile::Custom);
+        let mut classic = preset_map(Profile::Classic);
+        classic.insert("profile".to_owned(), "classic".to_owned());
+        assert_eq!(infer_profile(&classic), Profile::Classic);
+        classic.insert("jump".to_owned(), "J".to_owned());
+        assert_eq!(infer_profile(&classic), Profile::Custom, "one edited binding");
+        let mut modern = HashMap::new();
+        modern.insert("profile".to_owned(), "modern".to_owned());
+        assert_eq!(infer_profile(&modern), Profile::Modern);
+        modern.insert("sprint".to_owned(), "Ctrl".to_owned());
+        assert_eq!(infer_profile(&modern), Profile::Custom);
         // Custom stays Custom even if the bindings equal a preset.
-        let mut custom = preset_map(Profile::Gta5);
+        let mut custom = preset_map(Profile::Classic);
         custom.insert("profile".to_owned(), "custom".to_owned());
         assert_eq!(infer_profile(&custom), Profile::Custom);
     }
@@ -2287,24 +2366,24 @@ mod tests {
     fn switching_profile_replaces_bindings_and_keeps_options() {
         let mut text = "# my file\nsensitivity = 2.5\nsprint = Ctrl\nA = Shift\nlb = Q\nprofile = custom\n".to_owned();
         let mut entries = parse_ini_text(&text);
-        apply_profile_to(&mut text, &mut entries, Profile::Gta5);
+        apply_profile_to(&mut text, &mut entries, Profile::Classic);
         let parsed = parse_ini_text(&text);
         assert_eq!(parsed, entries, "text and entries agree");
         assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("2.5"));
         assert_eq!(parsed.get("sprint").map(String::as_str), Some("SPACE"));
         assert_eq!(parsed.get("crouch").map(String::as_str), Some("SHIFT"));
         assert!(!parsed.contains_key("a") && !parsed.contains_key("lb"));
-        assert_eq!(parsed.get("profile").map(String::as_str), Some("gta5"));
+        assert_eq!(parsed.get("profile").map(String::as_str), Some("classic"));
         assert!(text.contains("# my file"));
-        assert_eq!(infer_profile(&parsed), Profile::Gta5);
+        assert_eq!(infer_profile(&parsed), Profile::Classic);
 
-        apply_profile_to(&mut text, &mut entries, Profile::Gta6);
+        apply_profile_to(&mut text, &mut entries, Profile::Modern);
         let parsed = parse_ini_text(&text);
-        assert_eq!(parsed.get("profile").map(String::as_str), Some("gta6"));
+        assert_eq!(parsed.get("profile").map(String::as_str), Some("modern"));
         assert!(!parsed.contains_key("jump") && !parsed.contains_key("horn"));
         assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("2.5"));
-        assert_eq!(infer_profile(&parsed), Profile::Gta6);
-        // GTA 6 is exactly the default bindings.
+        assert_eq!(infer_profile(&parsed), Profile::Modern);
+        // Modern PC is exactly the default bindings.
         assert_eq!(build_bindings(&parsed), build_bindings(&HashMap::new()));
 
         // Custom keeps the bindings, only names them.
@@ -2316,9 +2395,9 @@ mod tests {
     }
 
     #[test]
-    fn gta5_preset_only_uses_known_binding_keys_and_valid_keys() {
+    fn classic_preset_only_uses_known_binding_keys_and_valid_keys() {
         let names = binding_key_names();
-        for &(k, v) in GTA5_PRESET {
+        for &(k, v) in CLASSIC_PRESET {
             assert!(names.contains(&k), "{k} is not a binding key");
             if !v.eq_ignore_ascii_case("none") {
                 for part in v.split(',') {
@@ -2326,7 +2405,7 @@ mod tests {
                 }
             }
         }
-        assert_ne!(build_bindings(&preset_map(Profile::Gta5)), build_bindings(&HashMap::new()));
+        assert_ne!(build_bindings(&preset_map(Profile::Classic)), build_bindings(&HashMap::new()));
     }
 
     #[test]
@@ -2347,8 +2426,8 @@ mod tests {
     }
 
     #[test]
-    fn gta5_preset_keys_emit_the_games_default_pad_actions() {
-        let b = build_bindings(&preset_map(Profile::Gta5));
+    fn classic_preset_keys_emit_the_games_default_pad_actions() {
+        let b = build_bindings(&preset_map(Profile::Classic));
         let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false);
         // Shift runs (L3), it does not jump (A).
         assert_eq!(press(0x10), LEFT_STICK);
