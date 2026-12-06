@@ -58,6 +58,66 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// windows-sys' memory module).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
+/// Virtual address space reserved below 4 GiB before `D3D12CreateDevice` runs,
+/// so AMD's `amdxc64.dll` cannot exhaust the low 4 GiB before the title's
+/// `ADDRESS_32BIT` `XMemVirtualAlloc` (185 MiB descriptor heap) runs.
+static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
+
+/// Reserves a 512 MiB virtual-only (`MEM_RESERVE`, zero commit) cushion below
+/// 4 GiB before the host D3D12 device is created. Released automatically if a
+/// 32-bit `XMemVirtualAlloc` needs the space.
+pub fn reserve_low4g_cushion() {
+    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return;
+    }
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: std::ptr::null_mut(),
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    for mb in [512usize, 384, 256] {
+        // SAFETY: reserves virtual address space only (no commit).
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                mb * MIB,
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+                &mut parameter,
+                1,
+            )
+        };
+        if !at.is_null() {
+            *slot = Some(at as usize);
+            tracing::info!(
+                at = format_args!("{at:p}"),
+                size_mb = mb,
+                "xmem: reserved low-4GiB cushion for 32-bit title allocations"
+            );
+            return;
+        }
+    }
+}
+
+fn release_low4g_cushion() -> bool {
+    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = slot.take() else {
+        return false;
+    };
+    // SAFETY: address returned by `VirtualAlloc2(..., MEM_RESERVE, ...)` above.
+    unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        "xmem: released low-4GiB cushion for 32-bit title allocation"
+    );
+    true
+}
+
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
 /// title's big pools would otherwise crowd out) up to 46 down to 40 bits
@@ -134,48 +194,55 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
-    // The title's 32-bit graphics heap (a placeholder reservation below
-    // 4 GiB): from the stretch kept for it at the start, if there is one
-    // ([`reserve_low_window`]).
-    let low_heap = constrained
-        && flags & ADDRESS_32BIT != 0
-        && kind & MEM_RESERVE_PLACEHOLDER != 0
-        && kind & MEM_COMMIT == 0;
-    let early = if low_heap {
-        take_low_window(size, requirements.Alignment)
-    } else {
-        std::ptr::null_mut()
+    // SAFETY: the title's own arguments, cleaned of console bits; the
+    // parameter points at `requirements`, which outlives the call.
+    let mut at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            base,
+            size,
+            kind,
+            protect,
+            if constrained {
+                &mut parameter
+            } else {
+                std::ptr::null_mut()
+            },
+            constrained.into(),
+        )
     };
-    let at = if !early.is_null() {
-        early
-    } else {
-        // SAFETY: the title's own arguments, cleaned of console bits; the
-        // parameter points at `requirements`, which outlives the call.
-        unsafe {
+    if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
+        // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
+        at = unsafe {
             VirtualAlloc2(
                 GetCurrentProcess(),
                 base,
                 size,
                 kind,
                 protect,
-                if constrained {
-                    &mut parameter
-                } else {
-                    std::ptr::null_mut()
-                },
-                constrained.into(),
+                &mut parameter,
+                1,
             )
-        }
-    };
-    if at.is_null() && flags & ADDRESS_32BIT != 0 {
-        let error = std::io::Error::last_os_error();
-        // The map walks the whole 4 GiB: said for the first refusals only.
-        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
-            tracing::warn!(size, %error, below_4_gib = %low_map(), "32-bit memory refused: what holds the address space below 4 GiB (said 3 times at most)");
-        }
+        };
     }
-    if base.is_null() {
+    if at.is_null() {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(
+            base = format_args!("{base:p}"),
+            size,
+            size_mb = size / MIB,
+            asked_kind = format_args!("{asked_kind:#x}"),
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            lowest = format_args!("{lowest:#x}"),
+            highest = format_args!("{highest:#x}"),
+            %error,
+            "XMemVirtualAlloc: failed"
+        );
+        if base.is_null() && flags & ADDRESS_32BIT != 0 {
+            log_low4g_map();
+        }
+    } else if base.is_null() {
         tracing::debug!(
             size,
             kind = format_args!("{kind:#x}"),
@@ -198,183 +265,50 @@ pub extern "system" fn XMemVirtualAlloc(
     at
 }
 
-/// The stretch below 4 GiB kept from the start for the title's 32-bit
-/// graphics heap: base and bytes of a placeholder (none: not kept, or
-/// already handed out or let go).
-static LOW_WINDOW: Mutex<Option<(usize, usize)>> = Mutex::new(None);
-
-/// `LARP_LOW_WINDOW_MB`: how much address space below 4 GiB to keep at
-/// the start for the title's 32-bit graphics heap (default 256; `0`: none,
-/// as before).
-fn low_window_bytes() -> usize {
-    let mb = std::env::var("LARP_LOW_WINDOW_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(256);
-    mb.min(2048) * MIB
-}
-
-/// Keeps a stretch of address space below 4 GiB for the title's 32-bit
-/// graphics heap (one placeholder reservation of 185 MB in Grand Theft Auto
-/// VI, asked for once, after the title, its DLLs, the graphics driver and
-/// whatever else the process loads are in place): called first thing on a
-/// run. The heap must be one free stretch below 4 GiB when the title asks;
-/// what lands below 4 GiB before then (DLLs with low preferred bases,
-/// overlays, drivers) can leave no stretch that big, and the title's call
-/// then fails (`XMemVirtualAlloc refused`, flags with bit 4) though
-/// gigabytes of it are free in pieces. Kept as one placeholder, the
-/// stretch is split off for the title's heap ([`take_low_window`]).
-pub fn reserve_low_window() {
-    let bytes = low_window_bytes();
-    if bytes == 0 {
-        return;
-    }
-    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
-        LowestStartingAddress: std::ptr::null_mut(),
-        HighestEndingAddress: u32::MAX as usize as *mut c_void,
-        Alignment: 0,
-    };
-    let mut parameter = MEM_EXTENDED_PARAMETER::default();
-    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
-    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-    // SAFETY: a new placeholder at an address of the host's choice; the
-    // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            std::ptr::null(),
-            bytes,
-            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
-            PAGE_NOACCESS,
-            &mut parameter,
-            1,
-        )
-    };
-    if at.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            mb = bytes / MIB,
-            %error,
-            below_4_gib = %low_map(),
-            "no stretch below 4 GiB kept for the title's 32-bit graphics heap (LARP_LOW_WINDOW_MB)"
-        );
-        return;
-    }
-    tracing::info!(
-        at = format_args!("{:#x}", at as usize),
-        mb = bytes / MIB,
-        below_4_gib = %low_map(),
-        "a stretch below 4 GiB kept for the title's 32-bit graphics heap (LARP_LOW_WINDOW_MB)"
-    );
-    *LOW_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((at as usize, bytes));
-}
-
-/// The title's first 32-bit placeholder reservation of `size` bytes: split
-/// off the front of the kept stretch, the rest let go, so that the title
-/// gets one placeholder of its size as from the host. Null (and the stretch
-/// let go, so the host's own search finds it free) if nothing is kept or it
-/// does not fit.
-fn take_low_window(size: usize, align: usize) -> *mut c_void {
-    const K64: usize = 64 << 10;
-    let Some((at, bytes)) = LOW_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-        return std::ptr::null_mut();
-    };
-    let fits = size > 0 && size.is_multiple_of(K64) && size <= bytes && (align == 0 || at.is_multiple_of(align));
-    // SAFETY: our own placeholder, split at a 64 KiB boundary inside it,
-    // or released whole.
-    let given = unsafe {
-        if !fits {
-            VirtualFree(at as *mut c_void, 0, MEM_RELEASE);
-            false
-        } else if size == bytes {
-            true
-        } else if VirtualFree(at as *mut c_void, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0 {
-            VirtualFree((at + size) as *mut c_void, 0, MEM_RELEASE);
-            true
-        } else {
-            let error = std::io::Error::last_os_error();
-            tracing::warn!(%error, "the kept stretch below 4 GiB could not be split: let go");
-            VirtualFree(at as *mut c_void, 0, MEM_RELEASE);
-            false
-        }
-    };
-    if given {
-        tracing::info!(
-            at = format_args!("{at:#x}"),
-            size,
-            "the title's 32-bit graphics heap placed in the stretch kept for it at the start"
-        );
-        at as *mut c_void
-    } else {
-        tracing::info!(size, kept = bytes, "the title's 32-bit graphics heap does not fit the stretch kept for it: let go, the host places it");
-        std::ptr::null_mut()
-    }
-}
-
-/// The address space below 4 GiB in one line: free in all, the biggest free
-/// stretch, and the biggest allocations there (base, MB, kind, file).
-fn low_map() -> String {
-    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
-    const LIMIT: usize = 1 << 32;
-    const MEM_FREE: u32 = 0x1_0000;
-    const MEM_IMAGE: u32 = 0x100_0000;
-    const MEM_MAPPED: u32 = 0x4_0000;
-    const MEM_PRIVATE: u32 = 0x2_0000;
-    // SAFETY: the pseudo handle of this process.
-    let process = unsafe { GetCurrentProcess() };
-    let (mut free, mut biggest, mut biggest_at) = (0usize, 0usize, 0usize);
-    // Allocation base -> bytes and kind.
-    let mut held: BTreeMap<usize, (usize, u32)> = BTreeMap::new();
-    let mut here = 0usize;
-    while here < LIMIT {
-        // SAFETY: plain data filled in by the query.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        if unsafe { VirtualQueryEx(process, here as *const c_void, &mut info, size_of_val(&info)) } == 0 {
+/// Logs the largest free gap and large occupied regions (>= 32 MiB) below 4 GiB
+/// when a 32-bit `XMemVirtualAlloc` fails.
+fn log_low4g_map() {
+    use windows_sys::Win32::System::Memory::MEM_FREE;
+    let mut addr: usize = 0;
+    let limit: usize = 1usize << 32;
+    let mut max_free: usize = 0;
+    let mut total_free: usize = 0;
+    let mut busy = Vec::new();
+    while addr < limit {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: querying our own process.
+        let got = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                addr as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 || info.RegionSize == 0 {
             break;
         }
-        let start = info.BaseAddress as usize;
-        let len = info.RegionSize.min(LIMIT.saturating_sub(start));
+        let end = addr.saturating_add(info.RegionSize).min(limit);
+        let span = end.saturating_sub(addr);
         if info.State == MEM_FREE {
-            free += len;
-            if len > biggest {
-                (biggest, biggest_at) = (len, start);
-            }
-        } else {
-            let entry = held.entry(info.AllocationBase as usize).or_insert((0, info.Type));
-            entry.0 += len;
+            max_free = max_free.max(span);
+            total_free += span;
+        } else if span >= 32 * MIB {
+            busy.push(format!(
+                "{addr:#x}..{end:#x} ({} MiB, state={:#x}, type={:#x})",
+                span / MIB,
+                info.State,
+                info.Type
+            ));
         }
-        match start.checked_add(info.RegionSize) {
-            Some(next) if next > here => here = next,
-            _ => break,
-        }
+        addr = end;
     }
-    let mut big: Vec<(usize, usize, u32)> = held.into_iter().map(|(base, (len, kind))| (base, len, kind)).collect();
-    big.sort_by_key(|a| std::cmp::Reverse(a.1));
-    let used: usize = big.iter().map(|b| b.1).sum();
-    let mut line = format!(
-        "{} MB free in all, biggest free stretch {} MB at {biggest_at:#x}; {} MB in {} allocations, the biggest:",
-        free / MIB,
-        biggest / MIB,
-        used / MIB,
-        big.len()
+    tracing::warn!(
+        max_free_mb = max_free / MIB,
+        total_free_mb = total_free / MIB,
+        large_regions = ?busy,
+        "XMemVirtualAlloc: low 4 GiB address space map"
     );
-    for &(base, len, kind) in big.iter().take(10) {
-        let what = match kind {
-            MEM_IMAGE => "image",
-            MEM_MAPPED => "mapped",
-            _ => "private",
-        };
-        // Images and mapped files by their file (private memory has none).
-        let mut name = [0u16; 260];
-        let n = if kind == MEM_PRIVATE {
-            0
-        } else {
-            // SAFETY: a buffer of the length given.
-            unsafe { K32GetMappedFileNameW(process, base as *const c_void, name.as_mut_ptr(), name.len() as u32) as usize }
-        };
-        let file = String::from_utf16_lossy(&name[..n.min(name.len())]);
-        let file = file.rsplit('\\').next().unwrap_or_default();
-        line += &format!(" {base:#x} {} MB {what}{}{file};", len.div_ceil(MIB), if file.is_empty() { "" } else { " " });
-    }
-    line
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the
@@ -1654,58 +1588,5 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
-    }
-}
-
-#[cfg(test)]
-mod low_window_tests {
-    use super::*;
-    use windows_sys::Win32::System::Memory::VirtualQuery;
-
-    const MEM_FREE: u32 = 0x1_0000;
-
-    fn region(at: usize) -> MEMORY_BASIC_INFORMATION {
-        // SAFETY: plain data, filled in by the query.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: query metadata only, into a full-sized local buffer.
-        assert_ne!(unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) }, 0);
-        info
-    }
-
-    /// The kept stretch hands the title's heap one placeholder of its size
-    /// below 4 GiB, once: split off its front (185 MB, the title's heap),
-    /// whole (an exact fit), or not at all and let go (one that does not
-    /// fit). The cases share the one kept stretch, so they run in turn.
-    /// (The boundary cases are christopear's, from the review of the pull
-    /// request.)
-    #[test]
-    fn the_title_heap_is_split_off_the_kept_stretch() {
-        let window = low_window_bytes();
-        for size in [185 * MIB, window, window + MIB] {
-            reserve_low_window();
-            let (base, len) = LOW_WINDOW
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .expect("a stretch below 4 GiB to keep");
-            assert!(base + len <= 1 << 32);
-            let at = take_low_window(size, 64 << 10);
-            // Taken once, handed out or let go.
-            assert!(LOW_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).is_none());
-            assert!(take_low_window(size, 0).is_null());
-            if size <= len {
-                assert_eq!(at as usize, base);
-                assert_eq!(region(base).RegionSize, size);
-                assert_eq!(region(base).State, MEM_RESERVE);
-                if size < len {
-                    // The rest of the stretch is free again.
-                    assert_eq!(region(base + size).State, MEM_FREE);
-                }
-                // SAFETY: the placeholder just handed out.
-                assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
-            } else {
-                assert!(at.is_null());
-            }
-            assert_eq!(region(base).State, MEM_FREE);
-        }
     }
 }
