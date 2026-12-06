@@ -358,6 +358,8 @@ fn parse_vk(name: &str) -> Option<u8> {
         }
     }
     match s.as_str() {
+        "MOUSE1" | "LMB" | "LEFTMOUSE" => Some(0x01),
+        "MOUSE2" | "RMB" | "RIGHTMOUSE" => Some(0x02),
         "MOUSE3" | "MMB" => Some(0x04),
         "MOUSE4" | "XBUTTON1" => Some(0x05),
         "MOUSE5" | "XBUTTON2" => Some(0x06),
@@ -428,6 +430,8 @@ fn vk_name(vk: u8) -> String {
         return (vk as char).to_string();
     }
     match vk {
+        0x01 => "Mouse1".to_owned(),
+        0x02 => "Mouse2".to_owned(),
         0x04 => "Mouse3".to_owned(),
         0x05 => "Mouse4".to_owned(),
         0x06 => "Mouse5".to_owned(),
@@ -583,7 +587,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["map"], b'M', MENU);
     push_bind(&["a", "sprint"], 0x10, A);
     push_bind(&["confirm"], 0x0D, A);
-    push_bind(&["x", "jump"], 0x20, X);
+    push_bind(&["x", "jump", "melee"], 0x20, X);
     push_bind(&["b", "reload"], b'R', B);
     push_bind(&["cancel"], 0x08, B);
     push_bind(&["y", "enter_vehicle"], b'F', Y);
@@ -1517,11 +1521,18 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
 
 fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
     match vk {
+        0x01 => mb & MB_LEFT != 0,
+        0x02 => mb & MB_RIGHT != 0,
         0x04 => mb & MB_MIDDLE != 0,
         0x05 => mb & MB_X1 != 0,
         0x06 => mb & MB_X2 != 0,
         _ => key_held(keys, vk),
     }
+}
+
+/// Whether `vk` names a mouse button (Mouse1..Mouse5), not a keyboard key.
+fn is_mouse_vk(vk: u8) -> bool {
+    matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
 }
 
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
@@ -1569,6 +1580,8 @@ fn eval_buttons(
             || cfg.focus_vks.contains(&vk)
             || (handbrake_active && cfg.handbrake_vk == vk)
             || (direct_active && cfg.right_stick_mouse_vk == vk)
+            || cfg.left_trigger_vk == vk
+            || cfg.right_trigger_vk == vk
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -1667,8 +1680,21 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         buttons |= RIGHT;
     }
 
-    let mut left_trigger = if mb & MB_RIGHT != 0 { 1.0 } else { on(cfg.left_trigger_vk) };
-    let mut right_trigger = if mb & MB_LEFT != 0 { 1.0 } else { on(cfg.right_trigger_vk) };
+    // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
+    // mouse buttons; the hard LMB/RMB claims only stand while that trigger
+    // is not itself bound to a mouse button, so rebinding a trigger frees
+    // the mouse button it used to own.
+    let bound_trigger = |vk: u8, hard_bit: u32| -> f32 {
+        if bound_vk_held(keys, mb, vk) {
+            1.0
+        } else if !is_mouse_vk(vk) && mb & hard_bit != 0 {
+            1.0
+        } else {
+            0.0
+        }
+    };
+    let mut left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
+    let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
     let mut left_y = on(cfg.move_up) - on(cfg.move_down);
     if driving {
         apply_driving_overrides(
@@ -1898,6 +1924,24 @@ mod tests {
         assert_eq!(parse_vk("Mouse5"), Some(0x06));
         assert_eq!(vk_name(0x05), "Mouse4");
         assert_eq!(vk_name(0x06), "Mouse5");
+    }
+
+    #[test]
+    fn melee_alias_and_mouse_button_trigger_binds() {
+        assert_eq!(parse_vk("Mouse1"), Some(0x01));
+        assert_eq!(parse_vk("LMB"), Some(0x01));
+        assert_eq!(parse_vk("Mouse2"), Some(0x02));
+        assert_eq!(vk_name(0x01), "Mouse1");
+        assert_eq!(vk_name(0x02), "Mouse2");
+        // `melee = Mouse4`: Mouse4 presses X (melee), not the LB fallback.
+        let map = parse_ini_text("melee = Mouse4\n");
+        let b = build_bindings(&map);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), X);
+        // `rt = Mouse4`: Mouse4 is claimed by the trigger, no LB fallback.
+        let map = parse_ini_text("rt = Mouse4\n");
+        let b = build_bindings(&map);
+        assert_eq!(b.right_trigger_vk, 0x05);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
     }
 
     #[test]
