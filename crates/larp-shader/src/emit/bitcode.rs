@@ -623,6 +623,152 @@ impl Module {
         self.unify_latches();
     }
 
+    /// Moves active pixel-shader discard calls from eligible return blocks
+    /// into one exit block. This keeps killed lanes participating in
+    /// derivative/quad work until the shader has finished, avoiding an AMD
+    /// RDNA 2 driver miscompile triggered by early discard-and-return exits.
+    ///
+    /// Blocks with observable side effects after a discard are left unchanged.
+    /// Returns the number of discard calls moved.
+    pub fn unify_pixel_discards(&mut self) -> usize {
+        let Some(&discard_fn) = self.func_ids.get("dx.op.discard") else {
+            return 0;
+        };
+        let (rpo, _, _) = self.analyze();
+        let returns: Vec<usize> = rpo
+            .into_iter()
+            .filter(|&block| matches!(self.blocks[block].term, Some(Term::Ret)))
+            .collect();
+        if returns.len() < 2 {
+            return 0;
+        }
+
+        struct Deferred {
+            block: usize,
+            always_true: bool,
+            conditions: Vec<V>,
+            discards: usize,
+        }
+
+        let mut plan = Vec::with_capacity(returns.len());
+        let mut moved = 0usize;
+        let mut active_moved = 0usize;
+
+        for block in returns {
+            let mut saw_active_discard = false;
+            let mut blocked = false;
+            let mut always_true = false;
+            let mut conditions = Vec::new();
+            let mut discards = 0usize;
+            let mut active_discards = 0usize;
+
+            for &id in &self.blocks[block].body {
+                match &self.insts[id as usize].op {
+                    Op::Call(function, args) if *function == discard_fn && args.len() >= 2 => {
+                        discards += 1;
+                        match self.int_value(args[1]) {
+                            Some(0) => {}
+                            Some(_) => {
+                                saw_active_discard = true;
+                                active_discards += 1;
+                                always_true = true;
+                            }
+                            None => {
+                                saw_active_discard = true;
+                                active_discards += 1;
+                                if !always_true && !conditions.contains(&args[1]) {
+                                    conditions.push(args[1]);
+                                }
+                            }
+                        }
+                    }
+                    op if saw_active_discard => {
+                        let has_effect = match op {
+                            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                            Op::Call(function, _) => {
+                                let function = &self.funcs[*function as usize];
+                                let name = function
+                                    .name
+                                    .strip_prefix("dx.op.")
+                                    .unwrap_or(&function.name);
+                                let lane_sensitive = name.starts_with("wave")
+                                    || name.starts_with("quad")
+                                    || name.starts_with("isHelperLane");
+                                // Pixel outputs are suppressed by the unified discard at exit.
+                                // Wave/quad operations remain blocked even when marked ReadNone:
+                                // their result depends on which lanes are live.
+                                !name.starts_with("storeOutput")
+                                    && (lane_sensitive
+                                        || matches!(
+                                            opt::effect(function),
+                                            opt::Effect::Lanes | opt::Effect::Writes
+                                        ))
+                            }
+                            _ => false,
+                        };
+                        if has_effect {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if blocked {
+                continue;
+            }
+            moved += discards;
+            active_moved += active_discards;
+            plan.push(Deferred {
+                block,
+                always_true,
+                conditions,
+                discards,
+            });
+        }
+
+        if active_moved == 0 || plan.len() < 2 {
+            return 0;
+        }
+
+        let exit = self.new_block();
+        let i1 = self.int(1);
+        let killed = self.phi(exit, i1);
+        let mut incoming = Vec::with_capacity(plan.len());
+
+        for deferred in plan {
+            if deferred.discards > 0 {
+                self.blocks[deferred.block].body.retain(|&id| {
+                    !matches!(
+                        &self.insts[id as usize].op,
+                        Op::Call(function, _) if *function == discard_fn
+                    )
+                });
+            }
+
+            let condition = if deferred.always_true {
+                self.bool(true)
+            } else if deferred.conditions.is_empty() {
+                self.bool(false)
+            } else {
+                let mut combined = deferred.conditions[0];
+                for &condition in &deferred.conditions[1..] {
+                    combined = self.bin(deferred.block, Bin::Or, combined, condition);
+                }
+                combined
+            };
+            incoming.push((condition, deferred.block));
+            self.terminate(deferred.block, Term::Br(exit));
+        }
+
+        self.set_phi(killed, incoming);
+        let opcode = self.i32(82);
+        self.call(exit, V::Func(discard_fn), vec![opcode, killed]);
+        self.terminate(exit, Term::Ret);
+        moved
+    }
+
     /// A block that branches back to two loop headers (the inner loop's,
     /// and the outer's: "continue the outer loop" from inside the inner one)
     /// gets a latch block of its own for the outer loop, so each loop has
@@ -1351,5 +1497,194 @@ mod tests {
         assert!(matches!(m.blocks[j].term, Some(Term::CondBr(_, t, f)) if t == e3 && f == k));
         assert!(matches!(m.blocks[e3].term, Some(Term::Br(t)) if t == k));
         let _ = m.write();
+    }
+}
+
+#[cfg(test)]
+mod pixel_discard_tests {
+    use super::*;
+
+    fn module_with_discard() -> (Module, V) {
+        let mut module = Module::default();
+        let void = module.void();
+        let main_ty = module.func_ty(void, vec![]);
+        let _ = module.ptr(main_ty);
+        module.function("main", main_ty, None, true);
+
+        let i32_ty = module.int(32);
+        let i1_ty = module.int(1);
+        let discard_ty = module.func_ty(void, vec![i32_ty, i1_ty]);
+        let _ = module.ptr(discard_ty);
+        let discard = module.function("dx.op.discard", discard_ty, Some(Attr::NoUnwind), false);
+        (module, discard)
+    }
+
+    fn declare_void_fn(module: &mut Module, name: &str) -> V {
+        let void = module.void();
+        let ty = module.func_ty(void, vec![]);
+        let _ = module.ptr(ty);
+        module.function(name, ty, Some(Attr::NoUnwind), false)
+    }
+
+    fn reachable_returns(module: &Module) -> Vec<usize> {
+        let (rpo, _, _) = module.analyze();
+        rpo.into_iter()
+            .filter(|&block| matches!(module.blocks[block].term, Some(Term::Ret)))
+            .collect()
+    }
+
+    #[test]
+    fn merges_multiple_returns_and_or_combines_discard_conditions() {
+        let (mut module, discard) = module_with_discard();
+        let store_output = declare_void_fn(&mut module, "dx.op.storeOutput.f32");
+        let entry = module.new_block();
+        let early = module.new_block();
+        let middle = module.new_block();
+        let normal = module.new_block();
+        let opcode = module.i32(82);
+        let zero = module.i32(0);
+        let one = module.i32(1);
+        let first = module.cmp(entry, pred::EQ, zero, one);
+        let second = module.cmp(entry, pred::NE, zero, one);
+        module.terminate(entry, Term::CondBr(first, early, middle));
+
+        let always = module.bool(true);
+        module.call(early, discard, vec![opcode, first]);
+        module.call(early, discard, vec![opcode, always]);
+        module.terminate(early, Term::Ret);
+
+        let conditional = module.new_block();
+        module.terminate(middle, Term::CondBr(second, conditional, normal));
+        module.call(conditional, discard, vec![opcode, first]);
+        module.call(conditional, discard, vec![opcode, first]);
+        module.call(conditional, discard, vec![opcode, second]);
+        module.call(conditional, store_output, vec![]);
+        module.terminate(conditional, Term::Ret);
+        let never = module.bool(false);
+        module.call(normal, discard, vec![opcode, never]);
+        module.call(normal, store_output, vec![]);
+        module.terminate(normal, Term::Ret);
+
+        assert_eq!(module.unify_pixel_discards(), 6);
+        assert_eq!(module.blocks[normal].body.len(), 1);
+        let returns = reachable_returns(&module);
+        assert_eq!(returns.len(), 1);
+        let exit = returns[0];
+        assert_eq!(module.blocks[exit].phis.len(), 1);
+        let phi = module.blocks[exit].phis[0];
+        let Op::Phi(incoming) = &module.insts[phi as usize].op else {
+            panic!("expected unified discard phi");
+        };
+        assert_eq!(incoming.len(), 3);
+        let early_condition = incoming
+            .iter()
+            .find(|&&(_, block)| block == early)
+            .unwrap()
+            .0;
+        assert_eq!(module.int_value(early_condition), Some(-1));
+        let normal_condition = incoming
+            .iter()
+            .find(|&&(_, block)| block == normal)
+            .unwrap()
+            .0;
+        assert_eq!(module.int_value(normal_condition), Some(0));
+        let combined = incoming
+            .iter()
+            .find(|&&(_, block)| block == conditional)
+            .unwrap()
+            .0;
+        let V::Inst(or_id) = combined else {
+            panic!("expected combined OR condition");
+        };
+        assert!(matches!(
+            module.insts[or_id as usize].op,
+            Op::Bin(Bin::Or, left, right) if left == first && right == second
+        ));
+        assert_eq!(module.blocks[exit].body.len(), 1);
+        assert!(!module.write().is_empty());
+    }
+
+    #[test]
+    fn one_return_is_left_unchanged() {
+        let (mut module, discard) = module_with_discard();
+        let block = module.new_block();
+        let opcode = module.i32(82);
+        let always = module.bool(true);
+        module.call(block, discard, vec![opcode, always]);
+        module.terminate(block, Term::Ret);
+
+        assert_eq!(module.unify_pixel_discards(), 0);
+        assert_eq!(module.blocks.len(), 1);
+        assert_eq!(module.blocks[block].body.len(), 1);
+    }
+
+    #[test]
+    fn entry_only_discard_is_left_unchanged() {
+        let (mut module, discard) = module_with_discard();
+        let entry = module.new_block();
+        let first_return = module.new_block();
+        let second_return = module.new_block();
+        let opcode = module.i32(82);
+        let zero = module.i32(0);
+        let condition = module.cmp(entry, pred::EQ, zero, zero);
+        module.call(entry, discard, vec![opcode, condition]);
+        module.terminate(entry, Term::CondBr(condition, first_return, second_return));
+        module.terminate(first_return, Term::Ret);
+        module.terminate(second_return, Term::Ret);
+
+        assert_eq!(module.unify_pixel_discards(), 0);
+        assert_eq!(module.blocks.len(), 3);
+        assert_eq!(reachable_returns(&module).len(), 2);
+    }
+
+    #[test]
+    fn blocks_with_memory_or_wave_effects_after_discard_are_not_rewritten() {
+        let (mut module, discard) = module_with_discard();
+        let buffer_store = declare_void_fn(&mut module, "dx.op.rawBufferStore.i32");
+        let void = module.void();
+        let wave_ty = module.func_ty(void, vec![]);
+        let _ = module.ptr(wave_ty);
+        let wave_op = module.function(
+            "dx.op.waveActiveBallot",
+            wave_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let entry = module.new_block();
+        let buffer = module.new_block();
+        let middle = module.new_block();
+        let wave = module.new_block();
+        let middle2 = module.new_block();
+        let clean = module.new_block();
+        let normal = module.new_block();
+        let opcode = module.i32(82);
+        let always = module.bool(true);
+        let zero = module.i32(0);
+        let condition = module.cmp(entry, pred::EQ, zero, zero);
+
+        module.terminate(entry, Term::CondBr(condition, buffer, middle));
+        module.call(buffer, discard, vec![opcode, always]);
+        module.call(buffer, buffer_store, vec![]);
+        module.terminate(buffer, Term::Ret);
+
+        module.terminate(middle, Term::CondBr(condition, wave, middle2));
+        module.call(wave, discard, vec![opcode, always]);
+        module.call(wave, wave_op, vec![]);
+        module.terminate(wave, Term::Ret);
+
+        module.terminate(middle2, Term::CondBr(condition, clean, normal));
+        module.call(clean, discard, vec![opcode, always]);
+        module.terminate(clean, Term::Ret);
+        module.terminate(normal, Term::Ret);
+
+        assert_eq!(module.unify_pixel_discards(), 1);
+        assert!(matches!(module.blocks[buffer].term, Some(Term::Ret)));
+        assert_eq!(module.blocks[buffer].body.len(), 2);
+        assert!(matches!(module.blocks[wave].term, Some(Term::Ret)));
+        assert_eq!(module.blocks[wave].body.len(), 2);
+        assert!(matches!(module.blocks[clean].term, Some(Term::Br(_))));
+        assert!(matches!(module.blocks[normal].term, Some(Term::Br(_))));
+        assert_eq!(reachable_returns(&module).len(), 3);
+        assert!(!module.write().is_empty());
     }
 }
