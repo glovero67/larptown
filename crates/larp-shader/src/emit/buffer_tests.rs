@@ -640,7 +640,9 @@ mod gpu {
         typed: Option<Typed>,
         mut check: impl FnMut(&str, [u32; 4], u32),
     ) {
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut ran = 0;
         for (label, warp) in [("hardware", false), ("warp", true)] {
             let host = match device(warp) {
@@ -819,6 +821,8 @@ mod gpu {
         0xBF80_0000 | 8 << 16 | skip
     }
 
+    /// SOPP `s_barrier`.
+    const S_BARRIER: u32 = 0xBF8A_0000;
     /// SOP1 `s_and_saveexec_b64 s[sdst:sdst+1], vcc`.
     const fn s_and_saveexec_vcc64(sdst: u32) -> u32 {
         0xBE80_0000 | sdst << 16 | 0x24 << 8 | VCC_LO
@@ -898,21 +902,159 @@ mod gpu {
         assert!(all_uniform(&handles), "{handles:?}");
     }
 
-    /// A wave32 program on a wave32 host in a group of four waves: each console wave is a
-    /// host wave, so the skip is taken wave-wide whatever the group.
+    /// A wave32 program on a wave32 host in a group of one wave: the console wave is the
+    /// host's, the skip is taken wave-wide.
     #[test]
-    fn a_wave32_join_on_a_wave32_host_takes_the_skip_wave_wide_in_any_group() {
-        let (handles, widened) = translated(&per_lane_skip(), 128, false, true);
+    fn a_wave32_join_on_a_wave32_host_takes_the_skip_wave_wide() {
+        let (handles, widened) = translated(&per_lane_skip(), 32, false, true);
         assert_eq!(widened, 1, "{handles:?}");
         assert!(all_uniform(&handles), "{handles:?}");
     }
 
-    /// A wave64 program on a host of 64-lane waves: the console wave is the host's, the skip
-    /// is taken wave-wide.
+    /// A wave64 program on a host of 64-lane waves in a group of one wave: the console wave is
+    /// the host's, the skip is taken wave-wide.
     #[test]
     fn a_wave64_join_on_a_wave64_host_takes_the_skip_wave_wide() {
-        let (handles, widened) = translated(&per_lane_skip64(), 128, true, false);
+        let (handles, widened) = translated(&per_lane_skip64(), 64, true, false);
         assert_eq!(widened, 1, "{handles:?}");
+        assert!(all_uniform(&handles), "{handles:?}");
+    }
+
+    /// The same joins in groups of several console waves (four of 32 lanes, on either host;
+    /// two of 64 on a wave64 host): each wave would take the skip on its own, so it is not
+    /// taken wave-wide. Each lane keeps its own descriptor (non-uniform), nothing is asked of
+    /// the retry, and the program is still translated.
+    #[test]
+    fn a_join_in_a_group_of_several_waves_falls_back_to_non_uniform() {
+        for (body, threads, wave64, host_wave32) in [
+            (per_lane_skip(), 128, false, true),
+            (per_lane_skip(), 128, false, false),
+            (per_lane_skip64(), 128, true, false),
+        ] {
+            let (handles, widened) = translated(&body, threads, wave64, host_wave32);
+            let case = format!("{threads} threads, wave64 {wave64}, wave32 host {host_wave32}");
+            assert_eq!(widened, 0, "{case}: {handles:?}");
+            assert!(all_non_uniform(&handles), "{case}: {handles:?}");
+        }
+    }
+
+    /// [`per_lane_skip`] with a group barrier (`s_barrier`) in the skipped region, in a group of
+    /// four waves: taking the skip wave-wide would leave the barrier to the waves with a lane
+    /// in the region, and the group would wait for the others forever. Not widened: each
+    /// lane's own descriptor, non-uniform, and still a translation.
+    #[test]
+    fn a_join_after_a_skip_holding_a_group_barrier_in_several_waves_falls_back_to_non_uniform() {
+        let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(3)];
+        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body.extend([S_BARRIER, s_or_exec(20)]);
+        for host_wave32 in [true, false] {
+            let (handles, widened) = translated(&body, 128, false, host_wave32);
+            assert_eq!(widened, 0, "wave32 host {host_wave32}: {handles:?}");
+            assert!(all_non_uniform(&handles), "wave32 host {host_wave32}: {handles:?}");
+        }
+    }
+
+    /// A panic inside [`lower::with_split_joins`] (caught, as a compile worker does) leaves the
+    /// setting it found: the next program on the thread is widened again, and inside an outer
+    /// `with_split_joins` it stays per-lane.
+    #[test]
+    fn a_panic_inside_with_split_joins_restores_the_setting_before() {
+        let caught = std::panic::catch_unwind(|| lower::with_split_joins(|| panic!("a lowering that panics")));
+        assert!(caught.is_err());
+        let (handles, widened) = handles_of(&per_lane_skip());
+        assert_eq!(widened, 1, "{handles:?}");
+        assert!(all_uniform(&handles), "{handles:?}");
+        lower::with_split_joins(|| {
+            let caught = std::panic::catch_unwind(|| lower::with_split_joins(|| panic!("a lowering that panics")));
+            assert!(caught.is_err());
+            let (handles, widened) = handles_of(&per_lane_skip());
+            assert_eq!(widened, 0, "{handles:?}");
+            assert!(all_non_uniform(&handles), "{handles:?}");
+        });
+    }
+
+    /// A console mesh program of one wave of 32 lanes with a raw buffer view in its table (user
+    /// data 0, so `s8` after the 8 system SGPRs: [`HwStage::user_sgpr`]): `s[12:15]` holds the
+    /// view's descriptor, the lane's number is in `v0`, then `body` runs and every lane stores
+    /// `v0` through `s[12:15]`. It exports nothing. Translated as `emit` does, and validated
+    /// where `dxil.dll` is. The heap handles it made.
+    fn mesh_handles_of(body: &[u32]) -> Vec<(bool, bool)> {
+        let mut words = vec![s_mov_b32(9, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(12, 8));
+        // v_mbcnt_lo_u32_b32 v0, -1, 0
+        words.extend([0xD765_0000, 193 | 128 << 9]);
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 12, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads: 32,
+                max_vertices: 3,
+                max_primitives: 1,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        super::super::WIDENED.set(0);
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+        assert_eq!(shader.stage, HwStage::Ms);
+        assert_eq!(super::super::WIDENED.get(), 0, "a mesh program is not widened");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
+        assert!(!handles.is_empty(), "no heap handle made");
+        handles
+    }
+
+    /// [`per_lane_skip`] in a mesh program (the descriptor `s[12:15]`, loaded again in the
+    /// region from the table at `s[8:9]`): only compute programs take a skip wave-wide, so each
+    /// lane keeps its own descriptor (non-uniform) and the mesh program still translates.
+    #[test]
+    fn a_descriptor_joined_after_a_per_lane_skip_in_a_mesh_program_is_non_uniform() {
+        let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc(20), s_cbranch_execz(2)];
+        body.extend_from_slice(&s_load_dwordx4(12, 8));
+        body.push(s_or_exec(20));
+        let handles = mesh_handles_of(&body);
+        assert!(all_non_uniform(&handles), "{handles:?}");
+    }
+
+    /// The control for [`a_descriptor_joined_after_a_per_lane_skip_in_a_mesh_program_is_non_uniform`]:
+    /// the same mesh program without the skip makes a uniform handle.
+    #[test]
+    fn a_descriptor_loaded_once_in_a_mesh_program_is_uniform() {
+        let handles = mesh_handles_of(&[]);
         assert!(all_uniform(&handles), "{handles:?}");
     }
 
@@ -1024,28 +1166,43 @@ mod gpu {
     }
 
     /// A device as [`device`] makes it, with the debug layer and GPU-based validation on when
-    /// `LARP_TEST_GBV` is set.
+    /// `LARP_TEST_GBV` is set: then an error if either cannot be turned on or the device has no
+    /// info queue (no debug layer on it), rather than a device without them.
     fn checked_device(warp: bool) -> Result<Host, String> {
-        if std::env::var_os("LARP_TEST_GBV").is_some() {
+        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
+        if gbv {
             // SAFETY: a plain D3D12 call with a valid out pointer, before any device is made.
             unsafe {
                 let mut debug: Option<ID3D12Debug1> = None;
-                if D3D12GetDebugInterface(&mut debug).is_ok()
-                    && let Some(d) = debug
-                {
-                    d.EnableDebugLayer();
-                    d.SetEnableGPUBasedValidation(true);
-                }
+                D3D12GetDebugInterface(&mut debug)
+                    .map_err(|e| format!("LARP_TEST_GBV: no debug interface: {}", e.message()))?;
+                let d = debug.ok_or("LARP_TEST_GBV: no ID3D12Debug1 for GPU-based validation")?;
+                d.EnableDebugLayer();
+                d.SetEnableGPUBasedValidation(true);
             }
         }
-        device(warp)
+        let host = device(warp)?;
+        if gbv {
+            host.device
+                .cast::<ID3D12InfoQueue>()
+                .map_err(|e| format!("LARP_TEST_GBV: the device has no info queue: {}", e.message()))?;
+        }
+        Ok(host)
     }
 
-    /// The debug layer's stored messages on `host`'s device (none without it).
-    fn debug_messages(host: &Host) -> Vec<String> {
-        let Ok(queue) = host.device.cast::<ID3D12InfoQueue>() else {
-            return Vec::new();
-        };
+    /// Forgets the debug layer's stored messages on `host`'s device.
+    fn clear_debug_messages(host: &Host) {
+        if let Ok(queue) = host.device.cast::<ID3D12InfoQueue>() {
+            // SAFETY: a plain call on a live info queue.
+            unsafe { queue.ClearStoredMessages() };
+        }
+    }
+
+    /// The debug layer's stored messages on `host`'s device (none without it), each with its
+    /// severity (`D3D12_MESSAGE_SEVERITY`: 0 corruption, 1 error, 2 warning, 3 info, 4 message).
+    /// An error if the device has no info queue (no debug layer).
+    fn debug_messages(host: &Host) -> Result<Vec<(i32, String)>, String> {
+        let queue = host.device.cast::<ID3D12InfoQueue>().map_err(|e| format!("no info queue: {}", e.message()))?;
         let mut out = Vec::new();
         // SAFETY: the message is read into a buffer of the length the queue reports.
         unsafe {
@@ -1057,11 +1214,11 @@ mod gpu {
                 if queue.GetMessage(i, Some(m), &mut len).is_ok() {
                     let m = &*m;
                     let b = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
-                    out.push(String::from_utf8_lossy(b).into_owned());
+                    out.push((m.Severity.0, String::from_utf8_lossy(b).into_owned()));
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Runs `shader` (from [`build_two_view_cs`]) as one group of 32 threads on `host`, the
@@ -1081,13 +1238,22 @@ mod gpu {
                 device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| e.to_string())?;
-            let target = buffer(device, 512, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let target = buffer(device, 512, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let back = buffer(device, 512, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                     NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            // (the root signature indexes the sampler heap too: one must be bound)
+            let samplers: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 1,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
@@ -1117,7 +1283,7 @@ mod gpu {
             std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
             p.cast::<u32>().add(1).write(1);
             lists.Unmap(0, None);
-            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
             let mut views: Vec<(u8, u8)> = shader
@@ -1138,7 +1304,7 @@ mod gpu {
                     1 if slot == super::super::SLOT_TABLES => list.SetComputeRootShaderResourceView(param, lists.GetGPUVirtualAddress()),
                     1 => list.SetComputeRootShaderResourceView(param, zero_va),
                     _ => {
-                        let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
                         list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
                         scratch.push(b);
                     }
@@ -1182,9 +1348,13 @@ mod gpu {
     /// skip (`s_and_saveexec` of `v_cmp_gt_u32 8, v0`, `s_cbranch_execz`), and after the join
     /// every lane stores 1 at byte `4 * (lane + 1)` through `s[8:11]`. On the console the
     /// region's scalar load runs once for the wave, so every lane stores through the second
-    /// view. Per backend (hardware, WARP): the view each lane stored through.
+    /// view. Per backend (hardware, WARP): the view each lane stored through. With
+    /// `LARP_TEST_GBV` (the debug layer and GPU-based validation) the hardware backend must run
+    /// and the debug layer must report no corruption, error or warning; WARP may refuse the
+    /// console's wave size.
     #[test]
     fn lanes_that_skipped_a_region_store_through_the_descriptor_it_loaded() {
+        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
         const VCC_LO: u32 = 106;
         const EXEC_LO: u32 = 126;
         let body = [
@@ -1211,22 +1381,41 @@ mod gpu {
         ];
         let shader = build_two_view_cs(&body);
         let mut wrong = Vec::new();
+        let mut ran = Vec::new();
+        let mut skipped = Vec::new();
         for (backend, warp) in [("hardware", false), ("WARP", true)] {
             let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-            let Ok(host) = checked_device(warp) else {
-                eprintln!("{backend}: no device");
-                continue;
+            let host = match checked_device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("{backend}: no device: {e}");
+                    skipped.push(format!("{backend}: no device: {e}"));
+                    continue;
+                }
             };
+            // (what the debug layer said of making the device, such as CheckFeatureSupport being
+            // superseded under the Agility SDK, is not this program's)
+            clear_debug_messages(&host);
             // (WARP's waves are not of 32 lanes: a pipeline that keeps the console's wave of 32
             // is refused there)
             if let Err(e) = host.compute_pipeline(&shader) {
                 eprintln!("{backend}: no pipeline: {e}");
+                skipped.push(format!("{backend}: no pipeline: {e}"));
                 continue;
             }
             let got = run_two_views(&host, &shader);
-            for m in debug_messages(&host) {
-                eprintln!("{backend} debug layer: {m}");
+            let messages = match debug_messages(&host) {
+                Ok(messages) => messages,
+                Err(e) if gbv => panic!("{backend}: LARP_TEST_GBV: {e}"),
+                Err(_) => Vec::new(),
+            };
+            for (severity, m) in messages {
+                eprintln!("{backend} debug layer ({severity}): {m}");
+                if gbv && severity <= 2 {
+                    wrong.push(format!("{backend}: debug layer message of severity {severity}: {m}"));
+                }
             }
+            ran.push(backend);
             let words = match got {
                 Ok(words) => words,
                 Err(e) => panic!("{backend}: {e}"),
@@ -1244,6 +1433,9 @@ mod gpu {
             if by != "B".repeat(32) {
                 wrong.push(format!("{backend}: a lane that skipped the region stored through another view: {by}"));
             }
+        }
+        if gbv {
+            assert!(ran.contains(&"hardware"), "LARP_TEST_GBV: the hardware backend did not run ({})", skipped.join("; "));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }

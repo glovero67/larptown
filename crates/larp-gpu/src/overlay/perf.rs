@@ -57,14 +57,17 @@ pub(crate) fn presented() {
 }
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
-/// the first): the card's busy share in percent, and the megabytes of title
-/// memory a frame copied.
+/// the first): the card's busy share in percent (NaN too while it is not
+/// known), and the megabytes of title memory a frame copied.
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The frame line's figures of the second just counted (`host`'s meter).
-pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
-    BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
+pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
+    BUSY.store(
+        (busy_percent.unwrap_or(f64::NAN) as f32).to_bits(),
+        Ordering::Relaxed,
+    );
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
@@ -370,17 +373,30 @@ mod sampler {
                 }
             }
             // The card's last second, from the frame line.
-            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
-            if !busy.is_nan() {
-                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
+            let [busy, copied] =
+                [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            if !copied.is_nan() {
+                let busy = if busy.is_nan() {
+                    "-".to_owned()
+                } else {
+                    format!("{busy:.0}%")
+                };
+                rows.push(line(
+                    "GPU",
+                    format!("{busy}  {copied:.0} MB/frame"),
+                    Tone::Value,
+                ));
             }
-            // Memory: the process's private memory in the PC's physical
-            // memory (`crate::host::private_resident`); the card's own memory in
+            // Memory: the process's committed private memory, labelled
+            // Commit, not RAM: it counts pages committed whether in the PC's
+            // physical memory or not, so it reads above the resident figure
+            // (`crate::host::private_bytes`: one counter, no walk of the
+            // working set on the present thread); the card's own memory in
             // use, the target the layer aims to stay under
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
