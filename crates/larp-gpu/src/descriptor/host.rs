@@ -34,22 +34,23 @@ const NULL_KIND_BUF_UAV_RAW: u8 = 5;
 
 fn null_kind_for(view: &View) -> u8 {
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
-    // A raw null unordered buffer view and a typed one are different nulls
-    // (`null_uav_buffer_desc`).
-    let buf_uav = |view: &View| {
-        if null_uav_buffer_raw(view) {
-            NULL_KIND_BUF_UAV_RAW
-        } else {
-            NULL_KIND_BUF_UAV
-        }
-    };
     match view {
         View::Constant(..) => NULL_KIND_CBV,
         View::Placed(false, resource, _) if resource[0] == 1 => NULL_KIND_BUF_SRV,
         View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_SRV,
-        View::Placed(true, resource, _) if resource[0] == 1 => buf_uav(view),
-        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => buf_uav(view),
+        View::Placed(true, resource, _) if resource[0] == 1 => null_kind_buf_uav(view),
+        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => null_kind_buf_uav(view),
         _ => NULL_KIND_OTHER,
+    }
+}
+
+/// The null kind of a null unordered buffer view: a raw one and a typed one
+/// are different nulls (`null_uav_buffer_desc`).
+fn null_kind_buf_uav(view: &View) -> u8 {
+    if null_uav_buffer_raw(view) {
+        NULL_KIND_BUF_UAV_RAW
+    } else {
+        NULL_KIND_BUF_UAV
     }
 }
 
@@ -3875,5 +3876,12 @@ mod tests {
         assert_ne!(null_kind_for(&uav(39, 0, 1)), null_kind_for(&uav(42, 0, 0)));
         assert_eq!(null_kind_for(&uav(0, 16, 0)), null_kind_for(&uav(39, 0, 1)));
         assert_eq!(null_kind_for(&uav(2, 0, 0)), null_kind_for(&uav(42, 0, 0)));
+        // A view with no description (`View::Unordered(.., None)` over a
+        // buffer) is taken as raw, its null and its slot's null kind both.
+        let bare = View::Unordered(0, 0, None);
+        assert!(is_raw(null_uav_buffer_desc(&bare)), "no description");
+        assert_eq!(null_kind_buf_uav(&bare), NULL_KIND_BUF_UAV_RAW);
+        assert_eq!(null_kind_buf_uav(&uav(39, 0, 1)), NULL_KIND_BUF_UAV_RAW);
+        assert_eq!(null_kind_buf_uav(&uav(42, 0, 0)), NULL_KIND_BUF_UAV);
     }
 }
