@@ -1193,4 +1193,57 @@ mod gpu {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+
+    /// MUBUF `buffer_atomic_add` (0x32) or `buffer_atomic_cmpswap` (0x31)
+    /// `vdata, vaddr, s[srsrc:srsrc+3], 0 [idxen]`, returning the memory's
+    /// value with `glc`.
+    const fn buffer_atomic(op: u8, vdata: u8, vaddr: u8, srsrc: u8, idxen: bool, glc: bool) -> [u32; 2] {
+        let [w0, w1] = mubuf(op, vdata, vaddr, srsrc, idxen, 0);
+        [w0 | (glc as u32) << 14, w1]
+    }
+
+    /// A buffer atomic (`op`) through a view picked from the heap, at
+    /// element 1 of the slot in root constant 3, or at byte 0 of the
+    /// table's raw view (`heap` false): the `dx.op` calls and handles it
+    /// emits.
+    fn atomic_ops(op: u8, heap: bool) -> Vec<String> {
+        // s7 = 0 (the heap's high dword), v5 = 1 (the element), v0 = 7, v1 = 3.
+        let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 129), vop1(0x001, 0, 135), vop1(0x001, 1, 131)];
+        let srsrc = if heap {
+            body.extend(s_load_dwordx4_at(12, 6, 3));
+            12
+        } else {
+            8
+        };
+        body.extend(buffer_atomic(op, 0, 5, srsrc, heap, true));
+        let (_, ops) = super::super::shader::recording(|| build_cs(&body, heap));
+        ops
+    }
+
+    fn after<'a>(ops: &'a [String], handle: &str) -> Vec<&'a str> {
+        let at = ops.iter().position(|o| o == handle).unwrap_or_else(|| panic!("no {handle} in {ops:?}"));
+        ops[at + 1..].iter().map(String::as_str).collect()
+    }
+
+    /// An atomic through a view the program picks from the heap is a typed
+    /// one at the element where the host's table marks the slot's view as
+    /// one of a 32-bit integer format (a typed view on the host, unsigned
+    /// or signed as the table says), raw
+    /// elsewhere; one through the table's view stays raw alone.
+    #[test]
+    fn heap_atomics_go_typed_through_integer_views_and_raw_elsewhere() {
+        for (op, name) in [(0x32, "atomicBinOp.i32"), (0x31, "atomicCompareExchange.i32")] {
+            let ops = atomic_ops(op, true);
+            for handle in ["handle 0x100a 0x105", "handle 0x100a 0x104"] {
+                let typed = after(&ops, handle);
+                assert_eq!(typed.iter().find(|o| o.starts_with("atomic")), Some(&name), "{handle}: {ops:?}");
+            }
+            assert_eq!(ops.iter().filter(|o| *o == name).count(), 3, "two typed and a raw {name}: {ops:?}");
+            assert!(ops.iter().any(|o| o == "handle 0x100b 0x0"), "the raw handle: {ops:?}");
+
+            let ops = atomic_ops(op, false);
+            assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
+            assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
+        }
+    }
 }

@@ -13619,6 +13619,24 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// A buffer atomic `op` (an `atomicBinOp` operation, or `u32::MAX` for
+    /// compare-exchange, whose `vals` are new then compare) through `h` at
+    /// `coords`, in the current block: the value the memory held.
+    fn buffer_atomic(&mut self, op: u32, h: V, coords: [V; 3], vals: &[V]) -> V {
+        let i32t = self.s.t.i32;
+        if op == u32::MAX {
+            let mut args = vec![h];
+            args.extend(coords);
+            args.extend([vals[1], vals[0]]);
+            self.s.op(self.cur, "atomicCompareExchange.i32", Attr::NoUnwind, i32t, 79, &args)
+        } else {
+            let mut args = vec![h, self.s.m.i32(op)];
+            args.extend(coords);
+            args.push(vals[0]);
+            self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
+        }
+    }
+
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Buffer {
             data,
@@ -13741,7 +13759,8 @@ impl<'a> Lower<'a> {
         // element's byte. (Also tells the host this shader reads such
         // buffers.)
         let mut index = index;
-        if let Some(stride) = self.slot_stride(src)?
+        let heap_stride = self.slot_stride(src)?;
+        if let Some(stride) = heap_stride
             && let Some(element) = index
             && !typed
             && used.is_none()
@@ -13925,27 +13944,54 @@ impl<'a> Lower<'a> {
                 Some(v) if returns => self.i32_of(v)?,
                 _ => self.s.m.i32(0),
             };
+            // A view the program picks from the heap that the host made
+            // typed: the title's view of a 32-bit integer format (the
+            // host's table of strides marks it, [`Self::integer_view`],
+            // with a stride of 4), as `RWBuffer<uint>` atomics reach it.
+            // The console's atomics ignore the view's format; the host's
+            // raw access through a typed view is not defined (GPU-based
+            // validation: "UAV Dimension Expected: RawBuffer, UAV Dimension
+            // In Descriptor: TypedBuffer"). Through such a view the atomic
+            // is a typed one at the element, the byte over 4; through any
+            // other it stays raw.
+            let typed_view = match (heap_stride, self.integer_view(src)?) {
+                (Some(stride), Some((int, signed))) => {
+                    let four = self.s.m.i32(4);
+                    let by_four = self.s.m.cmp(c, pred::EQ, stride, four);
+                    let typed = self.s.m.bin(c, Bin::And, int, by_four);
+                    let two = self.s.m.i32(2);
+                    Some((typed, signed, self.s.m.bin(c, Bin::LShr, off, two)))
+                }
+                _ => None,
+            };
             let at = self.begin_guarded(guard);
-            let i32t = self.s.t.i32;
-            let r = if op == u32::MAX {
-                // cmpswap: data is (new, compare).
-                let mut args = vec![h];
-                args.extend(coords);
-                args.extend([vals[1], vals[0]]);
-                self.s.op(
-                    self.cur,
-                    "atomicCompareExchange.i32",
-                    Attr::NoUnwind,
-                    i32t,
-                    79,
-                    &args,
-                )
-            } else {
-                let mut args = vec![h, self.s.m.i32(op)];
-                args.extend(coords);
-                args.push(vals[0]);
-                self.s
-                    .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
+            let r = match typed_view {
+                None => self.buffer_atomic(op, h, coords, &vals),
+                Some((typed, signed, element)) => {
+                    let [on_typed, on_uint, on_sint, on_raw, join] = [(); 5].map(|()| self.s.m.new_block());
+                    self.s.m.terminate(self.cur, Term::CondBr(typed, on_typed, on_raw));
+                    self.s.m.terminate(on_typed, Term::CondBr(signed, on_sint, on_uint));
+                    // One 32-bit integer a element, of the view's sign: a
+                    // handle of the other is a mismatch of its own ("Component
+                    // Type Expected: UINT, Component Type In Descriptor: SINT").
+                    let mut ends = Vec::new();
+                    for (block, component) in [(on_uint, 0x105), (on_sint, 0x104)] {
+                        self.cur = block;
+                        let th = self.handle(site, src, false, (10 | 0x1000, component))?;
+                        let r = self.buffer_atomic(op, th, [element, iu, iu], &vals);
+                        ends.push((r, self.cur));
+                        self.s.m.terminate(self.cur, Term::Br(join));
+                    }
+                    self.cur = on_raw;
+                    let r = self.buffer_atomic(op, h, coords, &vals);
+                    ends.push((r, self.cur));
+                    self.s.m.terminate(self.cur, Term::Br(join));
+                    self.cur = join;
+                    let i32t = self.s.t.i32;
+                    let phi = self.s.m.phi(join, i32t);
+                    self.s.m.set_phi(phi, ends);
+                    phi
+                }
             };
             let r = self.end_guarded(at, &[(r, old)])[0];
             if returns {
