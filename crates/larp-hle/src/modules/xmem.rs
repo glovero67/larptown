@@ -169,7 +169,11 @@ pub extern "system" fn XMemVirtualAlloc(
     };
     if at.is_null() && flags & ADDRESS_32BIT != 0 {
         let error = std::io::Error::last_os_error();
-        tracing::warn!(size, %error, below_4_gib = %low_map(), "32-bit memory refused: what holds the address space below 4 GiB");
+        // The map walks the whole 4 GiB: said for the first refusals only.
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+            tracing::warn!(size, %error, below_4_gib = %low_map(), "32-bit memory refused: what holds the address space below 4 GiB (said 3 times at most)");
+        }
     }
     if base.is_null() {
         tracing::debug!(
