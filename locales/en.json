@@ -191,6 +191,8 @@
     "pool.upload": "upload, staging",
     "setting.alpha_transmission.about": "Quality of light through thin surfaces (leaves, cloth).",
     "setting.alpha_transmission.label": "Light through thin surfaces",
+    "setting.antilag2.about": "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. AMD cards. Off by itself while frame generation runs.",
+    "setting.antilag2.label": "AMD Anti-Lag 2",
     "setting.async_compute_enabled.about": "Lets the title run work on its asynchronous compute queue.",
     "setting.async_compute_enabled.label": "Asynchronous compute",
     "setting.bvh_quality.about": "Quality of the ray-tracing structures.",

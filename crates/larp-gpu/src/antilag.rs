@@ -1,6 +1,7 @@
-//! AMD Radeon Anti-Lag 2 (`LARP_ANTILAG2=1`, off by default): asks the AMD
-//! driver (`amdxc64.dll`, `AmdExtD3DCreateInterface`) to pace each frame's
-//! game tick right before the title reads input.
+//! AMD Radeon Anti-Lag 2 (the F10 menu's option, or `LARP_ANTILAG2=1`; off
+//! by default): asks the AMD driver (`amdxc64.dll`,
+//! `AmdExtD3DCreateInterface`) to pace each frame's game tick right before
+//! the title reads input.
 //!
 //! Ported from `eikkapine/jaxe` snapshot `amd` `09023980`, via RedHex
 //! `9ef8e0d3`.
@@ -15,8 +16,11 @@
 //! no tick runs and the driver is not called: the last mode it was given
 //! stands until the next tick.
 //!
-//! - Off by default: nothing is looked for, loaded or called unless
-//!   `LARP_ANTILAG2=1`.
+//! - Off by default: nothing is looked for, loaded or called until the
+//!   option is asked for ([`set`], from the settings at start or from the
+//!   menu while the title runs). The ask reaches the driver at the next
+//!   game tick; turning it off gives the driver `MODE_OFF` at that tick,
+//!   once, and then nothing more (the interface stays, unused).
 //! - Automatically off while frame generation runs (Anti-Lag 2 and
 //!   generated frames both pace the queue): the driver is told off once as
 //!   soon as [`crate::dlssfg`] or Streamline's DLSS-G generates, and on
@@ -32,7 +36,8 @@
 #![cfg(windows)]
 
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::core::{GUID, HRESULT, Interface};
 
@@ -74,7 +79,8 @@ struct Vtbl {
 struct Api(*mut c_void);
 // SAFETY: driver interface is invoked serially at tick_start(), matching SDK rules.
 unsafe impl Send for Api {}
-// SAFETY: synchronized via OnceLock and single-frame-origin serialization.
+// SAFETY: shared through the OnceLock; every call on it (`update`) is made
+// with GIVING held, so no two overlap.
 unsafe impl Sync for Api {}
 
 impl Api {
@@ -101,8 +107,25 @@ impl Drop for Api {
     }
 }
 
-pub(crate) fn parse_wanted(setting: Option<&str>) -> bool {
-    setting.is_some_and(|v| v.trim() == "1")
+/// What the layer's settings ask for: off until they give a value (the
+/// file, `LARP_ANTILAG2`, or the F10 menu, through `larp_hle::settings`).
+static WANTED: AtomicBool = AtomicBool::new(false);
+/// The mode last given to the driver ([`MODE_ON`] or [`MODE_OFF`]),
+/// [`NONE`] before the first tick that gave one.
+static GIVEN: AtomicU32 = AtomicU32::new(NONE);
+/// The ask the driver was last given [`GIVEN`] for: whether the layer was
+/// asked for Anti-Lag 2 at that call, which tells a change of the option
+/// from one of frame generation in the log.
+static ASKED: AtomicBool = AtomicBool::new(false);
+const NONE: u32 = u32::MAX;
+/// Serializes the driver's calls (the SDK's are not to overlap).
+static GIVING: Mutex<()> = Mutex::new(());
+
+/// Asks for Anti-Lag 2 (`on`) or for it off, from any thread at any time:
+/// the settings do this at start and the menu while the title runs. The
+/// driver hears it at the next game tick; while off, nothing is loaded.
+pub fn set(on: bool) {
+    WANTED.store(on, Relaxed);
 }
 
 pub(crate) fn should_run(wanted: bool, fg_enabled: bool) -> bool {
@@ -110,8 +133,7 @@ pub(crate) fn should_run(wanted: bool, fg_enabled: bool) -> bool {
 }
 
 fn wanted() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_wanted(std::env::var("LARP_ANTILAG2").ok().as_deref()))
+    WANTED.load(Relaxed)
 }
 
 /// Whether frames are being generated: the same condition `crate::dlssfg`
@@ -128,20 +150,28 @@ fn fg_enabled() -> bool {
         || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
 }
 
-/// Created once on the host device, at the first frame without frame
-/// generation; `None` when the driver lacks support.
-fn api() -> Option<&'static Api> {
-    static API: OnceLock<Option<Api>> = OnceLock::new();
-    API.get_or_init(|| {
-        let device = crate::host::host().map(|h| h.device.clone())?;
-        let made = create(&device);
-        match &made {
-            Ok(_) => tracing::info!("Anti-Lag 2 active (LARP_ANTILAG2=1)"),
-            Err(why) => tracing::info!("Anti-Lag 2 requested but unavailable: {why}"),
-        }
-        made.ok()
-    })
-    .as_ref()
+/// The driver's interface, or why there is none; looked for at the first
+/// tick that asks for it, and never while the option is off.
+static API: OnceLock<Result<Api, String>> = OnceLock::new();
+
+/// The driver's interface: `make` allows the first call to create it.
+fn api(make: bool) -> Option<&'static Api> {
+    let loaded = if make {
+        API.get_or_init(|| {
+            let made = crate::host::host()
+                .map(|h| h.device.clone())
+                .ok_or_else(|| "no host device".to_owned())
+                .and_then(|device| create(&device));
+            match &made {
+                Ok(_) => tracing::info!("Anti-Lag 2 active"),
+                Err(why) => tracing::info!("Anti-Lag 2 requested but unavailable: {why}"),
+            }
+            made
+        })
+    } else {
+        API.get()?
+    };
+    loaded.as_ref().ok()
 }
 
 fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result<Api, String> {
@@ -174,49 +204,65 @@ fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result
     Ok(api)
 }
 
-/// Whether the driver was last told on, under the lock that keeps the
-/// updates serial (the SDK's calls are not to overlap).
-static ON: Mutex<bool> = Mutex::new(false);
-
 /// One game tick's start, on the title's update thread, before the tick
 /// reads the pad: on while no frame is generated, told off once when
 /// generation starts. The mode is given at every tick, as the SDK asks.
 ///
 /// Outside the game there is no tick, so the driver is not called there;
-/// the last mode it was given stands. Turning the mode off (the menu) is
-/// given at the next tick.
+/// the last mode it was given stands. Turning the option off (the menu) is
+/// given at the next tick, once, and then nothing.
 pub fn tick_start() {
-    if !wanted() {
+    let wanted = wanted();
+    // Off, and the driver is not on (never told, or already told off):
+    // nothing to load or take back. This is all a tick costs without the
+    // option, before and after it was ever on.
+    if !wanted && GIVEN.load(Relaxed) != MODE_ON {
         return;
     }
-    let run = should_run(true, fg_enabled());
-    let mut on = ON.lock().unwrap_or_else(|e| e.into_inner());
-    if !run && !*on {
+    let run = should_run(wanted, fg_enabled());
+    let mode = if run { MODE_ON } else { MODE_OFF };
+    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let given = GIVEN.load(Relaxed);
+    // Off, and the driver already knows (or was never told): nothing more
+    // to say.
+    if !run && given != MODE_ON {
         return;
     }
-    let Some(api) = api() else {
+    // Only a tick that runs Anti-Lag 2 may create the interface: frame
+    // generation starting or the option going off uses the one there is.
+    let fresh = run && API.get().is_none();
+    let Some(api) = api(run) else {
         return;
     };
-    let hr = api.update(if run { MODE_ON } else { MODE_OFF });
+    // An interface made at this tick was given MODE_ON by `create`: that was
+    // this tick's Update, and a second would count as another frame.
+    let hr = if fresh { HRESULT(0) } else { api.update(mode) };
     if hr.is_err() {
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::warn!(?hr, run, "Anti-Lag 2: the driver refused a frame's update (said once)"));
-    } else if run != *on {
-        tracing::info!(on = run, "Anti-Lag 2: frame generation {}", if run { "stopped, on again" } else { "started, off" });
+        SAID.call_once(|| tracing::warn!(?hr, run, "Anti-Lag 2: the driver refused a tick's update (said once)"));
+    } else if given != NONE && run != (given == MODE_ON) {
+        if wanted != ASKED.load(Relaxed) {
+            tracing::info!(on = run, "Anti-Lag 2 {}", if run { "on" } else { "off" });
+        } else {
+            tracing::info!(on = run, "Anti-Lag 2: frame generation {}", if run { "stopped, on again" } else { "started, off" });
+        }
     }
-    *on = run;
+    ASKED.store(wanted, Relaxed);
+    GIVEN.store(mode, Relaxed);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_wanted, should_run};
+    use super::{set, should_run, wanted};
 
     #[test]
-    fn antilag2_gating_defaults_off_and_yields_to_framegen() {
-        assert!(!parse_wanted(None));
-        assert!(!parse_wanted(Some("0")));
-        assert!(!parse_wanted(Some("true")));
-        assert!(parse_wanted(Some("1")));
+    fn antilag2_starts_off_is_asked_and_yields_to_framegen() {
+        // Off until the settings ask; asking loads nothing.
+        assert!(!wanted());
+        set(true);
+        assert!(wanted());
+        set(false);
+        assert!(!wanted());
 
         assert!(!should_run(false, false));
         assert!(!should_run(false, true));

@@ -191,6 +191,8 @@
     "pool.upload": "wysyłanie",
     "setting.alpha_transmission.about": "Jakość światła przechodzącego przez cienkie powierzchnie (liście, tkanina).",
     "setting.alpha_transmission.label": "Światło przez cienkie",
+    "setting.antilag2.about": "Opóźnia logikę klatki dla mniejszego opóźnienia wejścia. Wyłączone podczas generowania klatek (AMD).",
+    "setting.antilag2.label": "AMD Anti-Lag 2",
     "setting.async_compute_enabled.about": "Pozwala grze używać kolejki obliczeń asynchronicznych.",
     "setting.async_compute_enabled.label": "Obliczenia asynch.",
     "setting.bvh_quality.about": "Jakość struktur ray tracingu.",

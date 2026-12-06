@@ -191,6 +191,8 @@
     "pool.upload": "envoi / staging",
     "setting.alpha_transmission.about": "Qualité de la lumière traversant les surfaces fines (feuilles, tissu).",
     "setting.alpha_transmission.label": "Lumière surfaces fines",
+    "setting.antilag2.about": "Démarre la logique de jeu au plus tard pour réduire la latence. Désactivé pendant la génération d'images (AMD).",
+    "setting.antilag2.label": "AMD Anti-Lag 2",
     "setting.async_compute_enabled.about": "Autorise le titre à utiliser sa file de calcul asynchrone.",
     "setting.async_compute_enabled.label": "Calcul asynchrone",
     "setting.bvh_quality.about": "Qualité des structures de ray tracing.",
