@@ -361,6 +361,10 @@ struct Lower<'a> {
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
+    /// Per IR block whether every lane runs it ([`all_lane_blocks`]); None with an indirect
+    /// exit. A descriptor joined where a predecessor is not such a block can differ between
+    /// lanes ([`Self::joined_alike`]).
+    whole_blocks: Option<Vec<bool>>,
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
     alike: Option<super::alike::Alike>,
@@ -948,6 +952,21 @@ pub(super) fn branches_around_of(
 /// waves meeting there), which the other forms of the program may give it.
 pub(super) fn needs_every_lane(what: &str) -> bool {
     what.ends_with("where not every lane runs") || what == MASK_ELSEWHERE
+}
+
+thread_local! {
+    /// [`with_split_joins`].
+    static SPLIT_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a descriptor joined where lanes that took a per-lane branch meet again made
+/// each lane's own, a non-uniform handle ([`Lower::split_join`]), not asked of the retry that
+/// takes the branch wave-wide: the form after that retry failed.
+pub(super) fn with_split_joins<T>(f: impl FnOnce() -> T) -> T {
+    let was = SPLIT_JOINS.replace(true);
+    let r = f();
+    SPLIT_JOINS.set(was);
+    r
 }
 
 /// The blocks where the last lowering on this thread wanted every lane and did not have it
@@ -2036,6 +2055,13 @@ pub(super) fn heap_first_lane_for(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
+    /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
+    pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -2230,6 +2256,10 @@ pub fn host_uses_wave32() -> bool {
     // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
     if LANE_PAIRS.get() {
         return false;
+    }
+    #[cfg(test)]
+    if let Some(wave32) = TEST_HOST_WAVE32.get() {
+        return wave32;
     }
     FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
@@ -2861,6 +2891,7 @@ impl<'a> Lower<'a> {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
                 _ => HashSet::new(),
             },
+            whole_blocks: all_lane_blocks(x.st),
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             lane_batch: HashMap::new(),
@@ -9208,14 +9239,16 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let _ = site;
+                let per_lane = self.split_join(src)?;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let phi = self.listed(src, phi, sampler, props);
-                Ok(self.s.heap_handle(self.cur, phi, sampler, false, props))
+                Ok(self.s.heap_handle(self.cur, phi, sampler, per_lane, props))
             }
             Source::Select { scc, args } => {
+                let per_lane = self.split_join(src)?;
                 let index = self.select_index(*scc, args, sampler)?;
                 let index = self.listed(src, index, sampler, props);
-                Ok(self.s.heap_handle(self.cur, index, sampler, false, props))
+                Ok(self.s.heap_handle(self.cur, index, sampler, per_lane, props))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -9225,6 +9258,71 @@ impl<'a> Lower<'a> {
                 let index = self.listed(src, index, sampler, props);
                 Ok(self.s.heap_handle(self.cur, index, sampler, true, props))
             }
+        }
+    }
+
+    /// For a handle made from the scalar descriptor `src`: whether it can differ between lanes
+    /// ([`Self::joined_alike`]). Where it can, the console still holds one descriptor for the
+    /// wave: the per-lane branches whose lanes meet again at its joins run their regions for
+    /// the whole wave there. In a compute program [`super::widen`] can make them so: the
+    /// lowering names the joins' predecessors in such regions and stops with [`LANE_MASK`],
+    /// the retry takes those branches wave-wide, and the joins are then alike. That is done
+    /// only where a console wave is one host wave and the program is lowered in its plain
+    /// form. Elsewhere (another stage; a wave64 program on a host of 32-lane waves, whose
+    /// retries are the forms of [`super::emit_forms`] for such programs; lane pairs or each
+    /// host wave on its own; a program with an indirect exit, whose per-lane regions are not
+    /// known), or where the retry failed ([`with_split_joins`]), each lane keeps its own
+    /// descriptor and the handle is non-uniform (`NonUniformResourceIndex`).
+    fn split_join(&self, src: &Source) -> Result<bool, Why> {
+        if self.joined_alike(src) {
+            return Ok(false);
+        }
+        let widenable = matches!(self.x.native.io, StageIo::Cs(_))
+            && !(self.x.native.wave64 && host_uses_wave32())
+            && !LANE_PAIRS.get()
+            && !LOCAL_WAVES.get()
+            && self.whole_blocks.is_some();
+        if !widenable || SPLIT_JOINS.get() {
+            return Ok(true);
+        }
+        fn split_preds(p: &Program, whole: Option<&[bool]>, src: &Source, out: &mut Vec<usize>) {
+            match src {
+                Source::Phi { block, args } => {
+                    for &q in &p.blocks[*block].preds {
+                        if !whole.is_some_and(|w| w.get(q).copied().unwrap_or(false)) {
+                            out.push(q);
+                        }
+                    }
+                    args.iter().for_each(|a| split_preds(p, whole, a, out));
+                }
+                Source::Select { args, .. } => args.iter().for_each(|a| split_preds(p, whole, a, out)),
+                _ => {}
+            }
+        }
+        let mut preds = Vec::new();
+        split_preds(self.x.p, self.whole_blocks.as_deref(), src, &mut preds);
+        preds.into_iter().for_each(need);
+        Err(LANE_MASK)
+    }
+
+    /// Whether every lane that reaches a use of the scalar descriptor `src`
+    /// holds the same one. The console keeps it in SGPRs, one for the wave,
+    /// but a branch on a lane mask (`s_cbranch_execz`, `vccz`) is the lane's
+    /// own branch here ([`crate::structure`]), so a descriptor joined where
+    /// such a branch's lanes meet again is the one each lane's own path
+    /// brought: that join counts only where every predecessor is a block all
+    /// lanes run (as for [`lane_uniform`]). The choice of a select is SCC,
+    /// the same in every lane. A handle made from a descriptor that is not
+    /// alike is marked non-uniform (`NonUniformResourceIndex`).
+    fn joined_alike(&self, src: &Source) -> bool {
+        match src {
+            Source::Phi { block, args } => {
+                let whole = |q: &usize| self.whole_blocks.as_ref().is_some_and(|w| w.get(*q).copied().unwrap_or(false));
+                self.x.p.blocks[*block].preds.iter().all(whole) && args.iter().all(|a| self.joined_alike(a))
+            }
+            Source::Select { args, .. } => args.iter().all(|a| self.joined_alike(a)),
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => false,
+            Source::Loaded { .. } | Source::Built { .. } | Source::Constant(_) => true,
         }
     }
 
@@ -9388,8 +9486,14 @@ impl<'a> Lower<'a> {
                 // each lane's own entry (see `resource::Waterfall`).
                 (entry, self.x.res.waterfall.loads.contains(load))
             }
-            Source::Phi { block, args } => (self.descriptor_phi(*block, args, false, 8)?, false),
-            Source::Select { scc, args } => (self.select_index(*scc, args, false)?, false),
+            Source::Phi { block, args } => {
+                let per_lane = self.split_join(src)?;
+                (self.descriptor_phi(*block, args, false, 8)?, per_lane)
+            }
+            Source::Select { scc, args } => {
+                let per_lane = self.split_join(src)?;
+                (self.select_index(*scc, args, false)?, per_lane)
+            }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 (self.lane_heap_index(src, false)?, true)
             }
