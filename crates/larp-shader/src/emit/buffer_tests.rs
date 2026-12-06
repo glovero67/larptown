@@ -353,7 +353,8 @@ mod gpu {
             body.extend(descriptor);
             body.extend(mubuf(0x07, 1, 5, 12, true, 0));
             body.extend(mubuf(0x00, 0, 5, 12, true, 0));
-            build_cs_with_table_entry(&body, false, Some(dword), |lowered| {
+            // Put the next descriptor inside the same declared UAV range; it is not the UINT view.
+            build_cs_with_table_entry(&body, false, Some(480), |lowered| {
                 assert_eq!(
                     lowered.typed_buffer_accesses,
                     [
