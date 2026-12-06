@@ -198,11 +198,22 @@ fn can(generator: Generator) -> bool {
 
 /// The most frames `generator` can generate to one of the title's, or why
 /// it cannot in this run.
+fn effective_offered(generator: Generator, raw_most: u32) -> u32 {
+    match generator {
+        Generator::Dlss => crate::mfg::effective_max_generated(raw_most).clamp(1, MOST_GENERATED),
+        _ => raw_most,
+    }
+}
+
 fn offered_by(generator: Generator) -> Result<u32, String> {
     if let Some(why) = GAVE_UP[generator.index()].get() {
         return Err(format!("given up for the rest of the run: {why}"));
     }
-    OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))
+    OFFERED[generator.index()]
+        .get()
+        .cloned()
+        .unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))
+        .map(|raw_most| effective_offered(generator, raw_most))
 }
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
@@ -317,7 +328,7 @@ fn asked() -> u32 {
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
     match OFFERED[generator.index()].get() {
-        Some(Ok(most)) if can(generator) => (generator, asked().min(*most)),
+        Some(Ok(raw_most)) if can(generator) => (generator, asked().min(effective_offered(generator, *raw_most))),
         _ => (generator, 0),
     }
 }
@@ -378,7 +389,8 @@ pub fn prepare() -> Vec<String> {
                 Generator::Mvfg => available_mvfg(),
                 Generator::Ditto => available_ditto(),
             })
-            .clone();
+            .clone()
+            .map(|raw_most| effective_offered(generator, raw_most));
         let name = generator.name();
         lines.push(match found {
             Ok(most) => format!(
@@ -445,7 +457,10 @@ fn available_dlss() -> Result<u32, String> {
         tracing::info!("{note}");
     }
     crate::mfg::try_unlock_loaded_providers();
-    Ok(crate::mfg::effective_max_generated(most.unwrap_or(1)).clamp(1, MOST_GENERATED))
+    // Store NGX's raw native max; `effective_offered` applies MFG unlocker policy
+    // dynamically so lazily loaded `nvngx_dlssg.dll` (patched in `make_ngx`) unlocks
+    // 3x–6x without being frozen at 2x by `OFFERED`'s `OnceLock`.
+    Ok(most.unwrap_or(1).clamp(1, MOST_GENERATED))
 }
 
 /// Where NGX looks for the model `nvngx_dlssg.dll`, as a message says it:
@@ -1561,6 +1576,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     map.set_u32(c"DLSSG.InternalWidth", render[0]);
     map.set_u32(c"DLSSG.InternalHeight", render[1]);
     map.set_u32(c"DLSSG.DynamicResolution", 0);
+    crate::mfg::try_unlock_loaded_providers();
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list.as_raw(), NGX_FEATURE_FRAME_GENERATION, params, &mut handle) };

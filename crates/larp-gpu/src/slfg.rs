@@ -673,7 +673,9 @@ struct State {
     /// Frame generation on, and the frames generated to each it was asked.
     on: bool,
     generated: u32,
-    /// The most the card generates, as DLSS-G said (0 not asked yet).
+    /// The native most the card reported via `dlssg_get_state` (0 not asked yet).
+    native_most: u32,
+    /// Effective most frames generated after MFG unlocker policy (0 not asked yet).
     most: u32,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
@@ -776,7 +778,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
-    if on && state.most == 0 {
+    if on && state.native_most == 0 {
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
         options.num_back_buffers = buffers();
         options.color_width = size[0];
@@ -786,9 +788,14 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
         let native_most = if code == 0 { s.num_frames_to_generate_max.max(1) } else { 1 };
-        let sl_max = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
-        state.most = sl_max;
+        state.native_most = native_most;
+        state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+    } else if on && state.native_most != 0 {
+        let refreshed = crate::mfg::effective_max_generated(state.native_most).clamp(1, 5);
+        if refreshed != state.most {
+            state.most = refreshed;
+        }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
     if on == state.on && generated == state.generated {
@@ -807,6 +814,14 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         state.on = on;
         state.generated = generated;
+        if on && !crate::mfg::gate_patched() {
+            crate::mfg::try_unlock_loaded_providers();
+            let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
+            if unlocked > state.most {
+                state.most = unlocked;
+                tracing::info!(most = state.most, "Streamline: DLSS Frame Generation: Ada MFG gate unlocked after provider load");
+            }
+        }
         if !on {
             FG_PER.store(1, Relaxed);
         }
