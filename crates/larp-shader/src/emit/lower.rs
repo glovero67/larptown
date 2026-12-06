@@ -56,6 +56,8 @@ enum Val {
 
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
+    #[cfg(all(test, windows))]
+    pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -3743,11 +3745,17 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        #[cfg(all(test, windows))]
+        let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
+            .map(|(name, props, mask)| (name.to_owned(), props, mask))
+            .collect();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
         };
         Ok(Lowered {
+            #[cfg(all(test, windows))]
+            typed_buffer_accesses,
             wave_size,
             cmp_samplers,
             root_cbvs,
