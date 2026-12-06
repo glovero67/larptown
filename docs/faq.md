@@ -65,12 +65,7 @@ Two possibilities:
 
 ---
 
-### 8. Is FitGirl's repack the same as the raw/CyberLeek files? Does `larp` work with both?
-Yes — once unpacked, both contain the same Xbox Series `game_scarlett_master.exe` (`b99f876b...`) and `.rpf` files. Just make sure `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) is present and intact (if you paused/resumed your torrent, run a **Force Recheck** in qBittorrent).
-
----
-
-### 9. Where did the source code come from, and what if I don't trust prebuilt `.exe` files?
+### 8. Where did the source code come from, and what if I don't trust prebuilt `.exe` files?
 - The original `src.zip` (`commit 1c2a608`, `GPL-3.0-or-later`) was published by CNF in Fluxer announcements.
 - The [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch is the **exact, unmodified** source archive.
 - Every single line added in our Enhanced Fork (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p larp` yourself.

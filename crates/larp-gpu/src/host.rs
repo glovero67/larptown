@@ -9,6 +9,10 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DisplayConfigGetDeviceInfo,
+};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -21,6 +25,7 @@ use windows::core::{Interface, PCWSTR, w};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
+use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -1150,6 +1155,13 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// For the memory line (`crate::shadow::memory_line`): the objects that
+/// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`]).
+pub(crate) fn retired_waiting() -> usize {
+    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
+    retired + RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline creations and trims): said
 /// once when the host device is removed ([`log_removal_context`]), with
@@ -1776,6 +1788,73 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// Native driver blob compatibility for the adapter selected by D3D12.
+pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
+    // SAFETY: the live adapter fills a descriptor with value fields.
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    // The LUID addresses this adapter in the current boot. Windows returns a
+    // device interface path, which identifies the instance across boots.
+    let mut name = DISPLAYCONFIG_ADAPTER_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+            size: size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
+            adapterId: desc.AdapterLuid,
+            id: 0,
+        },
+        ..Default::default()
+    };
+    // SAFETY: the header starts a writable packet of its declared size.
+    let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
+    if status != 0 {
+        tracing::debug!(status, "host adapter: no display device interface path");
+        return None;
+    }
+    // SAFETY: DXGI accepts this IID to report the selected adapter's driver
+    // package version, shared by its D3D9, D3D11 and D3D12 UMDs since WDDM 2.3.
+    let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+        .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
+        .ok()? as u64;
+    adapter_identity(&desc, &name.adapterDevicePath, driver, pix)
+}
+
+fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: bool) -> Option<WindowsIdentity> {
+    if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
+        || desc.VendorId == 0
+        || desc.DeviceId == 0
+        || driver == 0
+    {
+        return None;
+    }
+    let end = name.iter().position(|&unit| unit == 0).filter(|&end| end != 0)?;
+    let mut hash = blake3::Hasher::new();
+    for id in [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision] {
+        hash.update(&id.to_le_bytes());
+    }
+    for &unit in &name[..end] {
+        let unit = u8::try_from(unit).map_or(unit, |ascii| u16::from(ascii.to_ascii_lowercase()));
+        hash.update(&unit.to_le_bytes());
+    }
+    Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix })
+}
+
+#[cfg(test)]
+#[test]
+fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
+    let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 1, DeviceId: 2, ..Default::default() };
+    let a = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
+    desc.AdapterLuid.LowPart = 3;
+    desc.AdapterLuid.HighPart = 4;
+    let restarted = adapter_identity(&desc, &[65, 0], 1, false).unwrap();
+    let recased = adapter_identity(&desc, &[97, 0], 1, false).unwrap();
+    let other_adapter = adapter_identity(&desc, &[66, 0], 1, false).unwrap();
+    assert_eq!(a.adapter, restarted.adapter);
+    assert_eq!(a.adapter, recased.adapter);
+    assert_ne!(a.adapter, other_adapter.adapter);
+    assert!(adapter_identity(&desc, &[0], 1, false).is_none());
+    assert!(adapter_identity(&desc, &[65], 1, false).is_none());
+    assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -1832,6 +1911,10 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
+        let native = !on_wine();
+        // PIX can also launch this process with the GPU capturer already loaded.
+        let pix = native
+            && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
@@ -1905,6 +1988,9 @@ fn create() -> windows::core::Result<Host> {
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
             );
+        }
+        if native {
+            set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
@@ -13015,6 +13101,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -13625,6 +13712,28 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+    }
+
+    /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
+    /// Windows (`VendorId == 0x10de` and `!on_wine()`), via `IDXGIAdapter::CheckInterfaceSupport`.
+    pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {
+        static VERSION: OnceLock<Option<u32>> = OnceLock::new();
+        *VERSION.get_or_init(|| {
+            if on_wine() {
+                return None;
+            }
+            let adapter = self.adapter.as_ref()?;
+            // SAFETY: plain DXGI descriptor query on live adapter.
+            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            if desc.VendorId != 0x10de {
+                return None;
+            }
+            // SAFETY: queries the UMD version for IDXGIDevice on this adapter.
+            let umd = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
+            let c = ((umd >> 16) & 0xffff) as u32;
+            let d = (umd & 0xffff) as u32;
+            Some((c % 10) * 10_000 + d)
+        })
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
