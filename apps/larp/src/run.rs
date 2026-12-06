@@ -18,6 +18,11 @@ pub fn run(
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // Before anything else lands below 4 GiB: room for the title's
+    // 32-bit graphics heap (`LARP_LOW_WINDOW_MB`).
+    if execute {
+        larp_hle::modules::xmem::reserve_low_window();
+    }
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
