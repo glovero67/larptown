@@ -698,6 +698,32 @@ mod tests {
         assert_eq!(changed, programs, "a program is the same in both forms");
     }
 
+    /// How many of the listed programs do not translate for a host whose widest waves are 64
+    /// lanes (AMD), and which: a program that does not translate is not drawn or dispatched
+    /// with. Run alone (it sets the host's wave size for the process).
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn listed_programs_translate_for_a_wave64_host() {
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let stored = ListedShaders::new(&bytes);
+        larp_shader::emit::set_host_max_wave(64);
+        let mut failed: Vec<(String, String)> = stored
+            .0
+            .iter()
+            .filter_map(|(short, (_, container, _))| {
+                larp_shader::emit::translate(container).err().map(|e| (short.clone(), e.to_string()))
+            })
+            .collect();
+        failed.sort();
+        println!("wave64 host: containers={} do not translate={}", stored.0.len(), failed.len());
+        for (short, why) in &failed {
+            println!("  {short}: {why}");
+        }
+        let limit: usize = std::env::var("LARP_LIST_BENCH_MAX_FAILED").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+        assert!(failed.len() <= limit, "{} programs do not translate for a 64-lane host", failed.len());
+    }
+
     #[test]
     #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn compare_listed_shader_resolution() {
