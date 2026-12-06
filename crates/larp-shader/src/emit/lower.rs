@@ -2012,6 +2012,21 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
+/// host only (a WGP's two CUs have separate vector caches; NVIDIA's SM does
+/// not, and pays for globally coherent UAVs for nothing). The variable is
+/// read once; the host is asked at each call (it is told when the device
+/// is made).
+fn coherent_views_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_COHERENT_VIEWS").as_deref().map(str::trim) {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    });
+    asked.unwrap_or_else(host_is_amd)
+}
+
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
 /// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
 /// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
@@ -2555,7 +2570,8 @@ impl<'a> Lower<'a> {
         // The console runs a group on one CU (shared vector cache); an AMD RDNA host runs it
         // on a WGP (two CUs with separate caches), where a read after the barrier can observe
         // stale bytes rewritten by the other CU (tearing NPC/Jason mouths in `0aa7934094794dbf`,
-        // #1119). `LARP_COHERENT_VIEWS=0` disables. (Ported from blueoutpost/CNF-Larp-linux-amd.)
+        // #1119). On for AMD hosts; `LARP_COHERENT_VIEWS=0`/`1` forces it. (Ported from
+        // blueoutpost/CNF-Larp-linux-amd.)
         if matches!(x.native.stage, HwStage::Cs)
             && writes_uavs
             && insts().any(|i| i.name() == "s_barrier")
@@ -2563,7 +2579,7 @@ impl<'a> Lower<'a> {
                 matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                     && i.name().contains("load")
             })
-            && !std::env::var("LARP_COHERENT_VIEWS").is_ok_and(|v| v.trim() == "0")
+            && coherent_views_enabled()
         {
             s.coherent_views = true;
         }
