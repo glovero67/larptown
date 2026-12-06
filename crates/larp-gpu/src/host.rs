@@ -2015,6 +2015,7 @@ fn create() -> windows::core::Result<Host> {
         if is_amd {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
+                heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
             );
         }
