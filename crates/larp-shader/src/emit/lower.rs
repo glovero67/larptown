@@ -2293,7 +2293,7 @@ pub(super) fn host_is_amd() -> bool {
 /// not, and pays for globally coherent UAVs for nothing). The variable is
 /// read once; the host is asked at each call (it is told when the device
 /// is made).
-fn coherent_views_enabled() -> bool {
+pub fn coherent_views_enabled() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LARP_COHERENT_VIEWS").as_deref().map(str::trim) {
         Ok("0") => Some(false),
@@ -2841,7 +2841,7 @@ impl<'a> Lower<'a> {
         // barriers (writes and reads of views, `s_barrier`): mark its UAVs globally coherent.
         // The console runs a group on one CU (shared vector cache); an AMD RDNA host runs it
         // on a WGP (two CUs with separate caches), where a read after the barrier can observe
-        // stale bytes rewritten by the other CU (tearing NPC/Jason mouths in `0aa7934094794dbf`,
+        // stale bytes rewritten by the other CU (tearing NPC mouths in `0aa7934094794dbf`,
         // #1119). On for AMD hosts; `LARP_COHERENT_VIEWS=0`/`1` forces it. (Ported from
         // blueoutpost/CNF-Larp-linux-amd.)
         if matches!(x.native.stage, HwStage::Cs)

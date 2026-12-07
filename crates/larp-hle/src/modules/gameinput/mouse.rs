@@ -1586,7 +1586,7 @@ impl Profile {
     pub(crate) fn parse(text: &str) -> Option<Profile> {
         match text.trim().to_ascii_lowercase().as_str() {
             "modern" | "default" => Some(Profile::Modern),
-            "classic" | "gta5" => Some(Profile::Classic),
+            "classic" => Some(Profile::Classic),
             "custom" => Some(Profile::Custom),
             _ => None,
         }
@@ -3118,8 +3118,8 @@ mod tests {
     }
 
     #[test]
-    fn older_classic_and_gta5_files_take_the_mouse_shortcut_without_overwriting_edits() {
-        for (name, jump, melee) in [("classic", "MOUSE3, B", None), ("gta5", "none", Some("MOUSE3, B"))] {
+    fn older_classic_files_take_the_mouse_shortcut_without_overwriting_edits() {
+        for (name, jump, melee) in [("classic", "MOUSE3, B", None), ("an-older-name", "none", Some("MOUSE3, B"))] {
             let mut text = "sensitivity = 2.0\n".to_owned();
             let mut entries = preset_entries(Profile::Classic);
             entries.insert("profile".into(), name.into());
@@ -3623,7 +3623,7 @@ mod tests {
     }
 
     #[test]
-    fn classic_preset_flies_with_upstream_gta_vi_keys_and_the_numpad() {
+    fn classic_preset_flies_with_upstream_console_keys_and_the_numpad() {
         let b = build_bindings(&preset_entries(Profile::Classic));
         let f = &b.flight;
         // Throttle: Num+ / Num- (LMB / RMB are the throttle triggers themselves).
@@ -3703,7 +3703,7 @@ mod tests {
     }
 
     #[test]
-    fn pilot_seat_keys_map_to_gta_vi_pad_flight_controls() {
+    fn pilot_seat_keys_map_to_console_pad_flight_controls() {
         let b = build_bindings(&preset_entries(Profile::Classic));
         // Each action by its upstream key and by its numpad key: the same pad input.
         // W / Num8 nose down (stick forward), S / Num5 nose up (stick back): no throttle.
