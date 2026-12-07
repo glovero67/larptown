@@ -3148,6 +3148,30 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_profile_name_on_the_classic_layout_loads_as_classic_unchanged() {
+        // A file written with an older name for the Classic PC profile, layout untouched.
+        let mut text = "sensitivity = 1.5\n".to_owned();
+        let mut entries = preset_entries(Profile::Classic);
+        entries.insert("profile".into(), "an-older-name".into());
+        for (key, value) in &entries {
+            text = upsert_ini_key(&text, key, &[], value);
+        }
+        entries = parse_ini_text(&text);
+        let before = entries.clone();
+        assert_eq!(load_profile(&mut text, &mut entries), Profile::Classic);
+        for (key, value) in &before {
+            assert_eq!(entries.get(key), Some(value), "{key} kept");
+        }
+        assert_eq!(parse_ini_text(&text), entries);
+
+        // The same name on a layout that is neither preset stays the user's own.
+        let mut text = "profile = an-older-name\ncover = E\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        assert_eq!(load_profile(&mut text, &mut entries), Profile::Custom);
+        assert_eq!(text, "profile = an-older-name\ncover = E\n");
+    }
+
+    #[test]
     fn switching_profile_replaces_bindings_and_keeps_options() {
         let mut text = "# my file\nsensitivity = 2.5\nsprint = Ctrl\nA = Shift\nlb = Q\nprofile = custom\n".to_owned();
         let mut entries = parse_ini_text(&text);
