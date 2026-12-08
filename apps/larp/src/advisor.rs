@@ -27,13 +27,35 @@ pub fn check(heap: Option<Option<u32>>) {
     }
 }
 
-/// The shader heap fix as a command that runs when pasted into any
-/// PowerShell. An administrator PowerShell starts in `System32`, where a
-/// bare `larp.exe` is not found, so the hint names this `larp.exe` in full.
+/// The shader heap fix with this `larp.exe` named in full. An administrator
+/// PowerShell starts in `System32`, where a bare `larp.exe` is not found.
 #[cfg(any(windows, test))]
 fn nv_heap_fix(exe: Option<&std::path::Path>) -> String {
     let exe = exe.map_or_else(|| "larp.exe".to_owned(), |path| path.display().to_string());
-    larp_core::i18n::format("advisor.nv_heap_fix", &[&exe])
+    larp_core::i18n::format("advisor.nv_heap_fix", &[&nv_heap_command(&exe)])
+}
+
+/// `nv-profile --mb 2048` for `exe`: the bare path when it needs no quoting,
+/// which runs in cmd.exe and PowerShell alike; otherwise a PowerShell call
+/// with the path as a literal single-quoted string (quotes doubled), so `$`
+/// and backticks in a folder name are not expanded.
+#[cfg(any(windows, test))]
+fn nv_heap_command(exe: &str) -> String {
+    let bare = exe
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
+    if bare {
+        return format!("{exe} nv-profile --mb 2048");
+    }
+    let mut quoted = String::with_capacity(exe.len() + 2);
+    for c in exe.chars() {
+        // PowerShell also reads the typographic single quotes as quotes.
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    format!("& '{quoted}' nv-profile --mb 2048")
 }
 
 #[cfg(not(windows))]
@@ -121,19 +143,39 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 mod tests {
     use super::parse_smbios_ram_below_rated;
 
+    use super::nv_heap_command;
+
     #[test]
-    fn heap_fix_names_this_larp_exe_in_full() {
-        let exe = std::path::Path::new(r"C:\Games\My Larp\Larp\bin\larp.exe");
-        let hint = super::nv_heap_fix(Some(exe));
-        assert!(
-            hint.contains(r#"& "C:\Games\My Larp\Larp\bin\larp.exe" nv-profile --mb 2048"#),
-            "{hint}"
+    fn heap_command_is_the_bare_path_when_no_quoting_is_needed() {
+        assert_eq!(
+            nv_heap_command(r"D:\Games\Larp\bin\larp.exe"),
+            r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"
+        );
+    }
+
+    #[test]
+    fn heap_command_single_quotes_a_path_with_a_space() {
+        assert_eq!(
+            nv_heap_command(r"C:\Games\My Larp\Larp\bin\larp.exe"),
+            r"& 'C:\Games\My Larp\Larp\bin\larp.exe' nv-profile --mb 2048"
+        );
+    }
+
+    #[test]
+    fn heap_command_keeps_dollar_literal_and_doubles_single_quotes() {
+        assert_eq!(
+            nv_heap_command(r"D:\$old\O'Neil\larp.exe"),
+            r"& 'D:\$old\O''Neil\larp.exe' nv-profile --mb 2048"
+        );
+        assert_eq!(
+            nv_heap_command("D:\\a`b\\O\u{2019}s\\larp.exe"),
+            "& 'D:\\a`b\\O\u{2019}\u{2019}s\\larp.exe' nv-profile --mb 2048"
         );
     }
 
     #[test]
     fn heap_fix_without_a_path_still_gives_a_command() {
-        assert!(super::nv_heap_fix(None).contains(r#"& "larp.exe" nv-profile --mb 2048"#));
+        assert!(super::nv_heap_fix(None).ends_with("larp.exe nv-profile --mb 2048"));
     }
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {
