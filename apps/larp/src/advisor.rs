@@ -17,7 +17,7 @@ pub fn check(heap: Option<Option<u32>>) {
     if let Some(heap_mb) = heap {
         if heap_mb.is_none_or(|mb| mb < 1024) {
             eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
+            eprintln!("{}", nv_heap_fix(std::env::current_exe().ok().as_deref()));
         }
     }
 
@@ -25,6 +25,15 @@ pub fn check(heap: Option<Option<u32>>) {
     if let Some((configured, rated)) = check_ram_below_rated() {
         eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
     }
+}
+
+/// The shader heap fix as a command that runs when pasted into any
+/// PowerShell. An administrator PowerShell starts in `System32`, where a
+/// bare `larp.exe` is not found, so the hint names this `larp.exe` in full.
+#[cfg(any(windows, test))]
+fn nv_heap_fix(exe: Option<&std::path::Path>) -> String {
+    let exe = exe.map_or_else(|| "larp.exe".to_owned(), |path| path.display().to_string());
+    larp_core::i18n::format("advisor.nv_heap_fix", &[&exe])
 }
 
 #[cfg(not(windows))]
@@ -111,6 +120,21 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::parse_smbios_ram_below_rated;
+
+    #[test]
+    fn heap_fix_names_this_larp_exe_in_full() {
+        let exe = std::path::Path::new(r"C:\Games\My Larp\Larp\bin\larp.exe");
+        let hint = super::nv_heap_fix(Some(exe));
+        assert!(
+            hint.contains(r#"& "C:\Games\My Larp\Larp\bin\larp.exe" nv-profile --mb 2048"#),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn heap_fix_without_a_path_still_gives_a_command() {
+        assert!(super::nv_heap_fix(None).contains(r#"& "larp.exe" nv-profile --mb 2048"#));
+    }
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {
         let mut t = vec![0u8; 0x28];
