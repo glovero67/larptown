@@ -138,6 +138,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_HOIST_PROGRAMS",
     "LARP_HOST_WAVE",
     "LARP_WAVE64_PROGRAMS",
+    "LARP_IEEE_MUL",
     "LARP_JOIN_EDGES",
     "LARP_LOOP_EXIT",
     "LARP_LOOP_REPORT",
