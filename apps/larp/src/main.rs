@@ -23,6 +23,7 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod weather;
 mod weather_chapters;
 mod ziplogs;
 
