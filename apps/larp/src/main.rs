@@ -308,7 +308,8 @@ fn main() -> Result<()> {
         }
         Command::Recommend { exe, apply } => {
             #[cfg(windows)]
-            let heap = nvprofile::query_heap_mb(&nvprofile::own_name());
+            // The effective profile of this larp.exe by its full path, as at start (#4313).
+            let heap = nvprofile::startup_heap(nvprofile::own_path()).map(|(mb, _)| mb);
             #[cfg(not(windows))]
             let heap = None;
             recommend::run(exe.as_deref(), apply, heap)
