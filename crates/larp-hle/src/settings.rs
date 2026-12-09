@@ -22,6 +22,7 @@ mod extra;
 mod file;
 mod look;
 mod menu;
+pub mod recommend;
 mod share;
 
 use std::path::{Path, PathBuf};
@@ -175,6 +176,9 @@ static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// [`load`] found no settings file and wrote one: the first start of a new
+/// install ([`recommend::offer`] asks then).
+static FRESH: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
@@ -645,6 +649,7 @@ pub fn load(path: PathBuf) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
+            FRESH.store(true, Ordering::Relaxed);
             match save(&path, &text) {
                 Ok(()) => println!(
                     "settings       {} written with its defaults",
