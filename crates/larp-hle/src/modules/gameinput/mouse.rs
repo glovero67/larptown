@@ -365,7 +365,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "radio_wheel",
         aliases: &[],
         label: "Radio / vehicle menu (in vehicle)",
-        about: "While driving (keyboard_driving): D-pad Left, which is radio on foot and the indicator / vehicle menu at the wheel. Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        about: "While driving (keyboard_driving): D-pad Left, which is radio on foot and the indicator / vehicle menu at the wheel. Replaces that key's on-foot action in a vehicle, except while the weapon wheel key is held (Tab + Q switches its panel). Unbound by default.",
         default_text: "none",
     },
     ControlMeta {
@@ -2981,6 +2981,13 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
 }
 
+/// A key (or mouse button) bound to LB, the weapon / item wheel, is held.
+fn lb_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
+    cfg.buttons
+        .iter()
+        .any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk))
+}
+
 fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
@@ -2990,7 +2997,10 @@ fn eval_buttons(
     direct_active: bool,
 ) -> u32 {
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
-    let in_vehicle = driving;
+    // While the weapon / item wheel key (LB, Tab) is held they keep their on-foot action
+    // there too: the wheel's "next panel" prompt is RB (Q), which the radio key would
+    // otherwise turn into D-pad Left, so Tab + Q could not switch panels on a bike or in a car.
+    let in_vehicle = driving && !lb_key_held(cfg, keys, mb);
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
@@ -3717,6 +3727,22 @@ mod tests {
         // On foot H does nothing; driving, H is headlights (X).
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+    }
+
+    /// 9soqko, 2026-12-09: on a bike, Tab opened the item wheel but Q (its
+    /// "next panel" RB prompt) did nothing, because Q was the radio key there.
+    #[test]
+    fn vehicle_keys_keep_their_on_foot_action_while_the_wheel_key_is_held() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        let tab_q = [ks(0x09), ks(b'Q')];
+        // At the wheel, Tab + Q is LB + RB (switch the wheel's panel), not LB + D-pad Left.
+        assert_eq!(eval_buttons(&b, &tab_q, 0, true, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Q alone at the wheel is still the radio / vehicle menu.
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        // On foot nothing changes.
+        assert_eq!(eval_buttons(&b, &tab_q, 0, false, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Tab + H at the wheel: H has no on-foot action, so no headlights (X) either.
+        assert_eq!(eval_buttons(&b, &[ks(0x09), ks(b'H')], 0, true, false, false), LEFT_SHOULDER);
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
