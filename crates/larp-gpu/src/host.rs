@@ -1047,6 +1047,7 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -1907,12 +1908,13 @@ pub(crate) fn removal_context() -> String {
         _ => "copying back what a submission wrote",
     };
     let mut text = format!(
-        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
+        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; retirement requests since startup {} immediate and {} deferred; retirement entries queued for numbered submissions now {}; submissions started {} finished {}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::removal_note(),
         RETIREMENTS[0].load(Ordering::Relaxed),
         RETIREMENTS[1].load(Ordering::Relaxed),
+        RETIRED_QUEUED.load(Ordering::Relaxed),
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
@@ -8493,6 +8495,7 @@ impl Host {
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
+        crate::record_stats::requested(copies.len());
         if copies.is_empty() {
             return;
         }
@@ -8807,11 +8810,9 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
-        for upload in drained.uploads {
-            if let Some(buffer) = upload.buffer() {
-                retire(buffer);
-            }
-        }
+        retire_unique_upload_buffers(
+            drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
+        );
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -8963,17 +8964,14 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
-        for buffer in buffers {
-            retire(buffer);
-        }
+        retire_unique_upload_buffers(buffers);
         drop(seen);
         drop(ops);
-        for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
-            crate::mips::remade(slots.len() as u64);
-            for slot in slots {
-                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-            }
+        let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
+        let slots = crate::texevents::slots_showing_batch(&handles);
+        crate::mips::remade(slots.len() as u64);
+        for slot in slots {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
     }
 
@@ -14350,8 +14348,9 @@ pub(crate) fn on_wine() -> bool {
 }
 
 /// Copies host memory into title memory after a submission (what shaders
-/// wrote), leaving pages that are not mapped alone.
-pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
+/// wrote), leaving pages that are not mapped alone. Whether every byte was
+/// written: if not, a 4 KiB piece or more was not (others may have been).
+pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // Under Wine, writes into our own process (`NtWriteVirtualMemory`,
@@ -14385,17 +14384,20 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     // (timed with `crate::vmcalls` in diagnostics builds)
     let write = |at: usize, n: usize| crate::vmcalls::timed(|| write(at, n), |_| crate::vmcalls::Vm::Write);
     if len == 0 || write(dst as usize, len) {
-        return;
+        return true;
     }
+    let mut all = true;
     for_pieces(dst as usize, len, 64 << 10, |at, n| {
         if !write(at, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
                 if !write(at, n) {
+                    all = false;
                     crate::shadow::race(7, || format!("our write into title memory at {at:#x}+{n:#x} failed"));
                 }
             });
         }
     });
+    all
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of
@@ -16226,10 +16228,12 @@ mod execute_own_retirement_tests {
         retire_release(64, FlagOnDrop(retired_release.clone()));
         assert!(!retired.load(Ordering::SeqCst));
         assert!(!retired_release.load(Ordering::SeqCst));
+        assert!(removal_context().contains("retirement entries queued for numbered submissions now 0;"));
 
         // Advancing `STARTED` to 11 drains pending items and stamps them 11.
         assert_eq!(guard.advance_started(), 11);
         assert_eq!(SUBMIT_WINDOW.lock().unwrap().active.len(), 0);
+        assert!(removal_context().contains("retirement entries queued for numbered submissions now 2;"));
 
         // `bury(10)` must keep items stamped for submission 11; `bury(11)` drops them.
         bury(10);
@@ -16240,6 +16244,7 @@ mod execute_own_retirement_tests {
         bury(11);
         assert!(retired.load(Ordering::SeqCst));
         assert!(wait_for_flag(&retired_release));
+        assert!(removal_context().contains("retirement entries queued for numbered submissions now 0;"));
 
         // Unwind inside guarded scope releases pending items without stranding when idle.
         let unwound = Arc::new(AtomicBool::new(false));
@@ -17881,12 +17886,15 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
-    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
+    /// Whether the host GPU adapter is an AMD GPU ([`amd_adapter`]).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
+            .is_some_and(|d| {
+                let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                amd_adapter(d.VendorId, &String::from_utf16_lossy(&d.Description[..end]))
+            })
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
@@ -19747,6 +19755,36 @@ pub(crate) mod pix_test_support {
     }
 }
 
+/// Whether an adapter with this vendor id and description is AMD's
+/// (`VendorId == 0x1002`). Under Wine, DXVK's DXGI reports an NVIDIA card with
+/// AMD's vendor id unless NVAPI is enabled (`dxgi.hideNvidiaGpu`); the
+/// description keeps the card's name, so such a card is not taken for AMD.
+fn amd_adapter(vendor: u32, description: &str) -> bool {
+    vendor == 0x1002 && !description.to_ascii_uppercase().contains("NVIDIA")
+}
+
+#[cfg(test)]
+mod amd_adapter_tests {
+    use super::amd_adapter;
+
+    #[test]
+    fn an_amd_card_is_amd() {
+        assert!(amd_adapter(0x1002, "AMD Radeon RX 5700 XT"));
+    }
+
+    #[test]
+    fn an_nvidia_card_dxvk_reports_with_amds_vendor_id_is_not_amd() {
+        assert!(!amd_adapter(0x1002, "NVIDIA GeForce GTX 1080 Ti"));
+        assert!(!amd_adapter(0x1002, "NVIDIA GeForce RTX 4070"));
+    }
+
+    #[test]
+    fn other_vendors_are_not_amd() {
+        assert!(!amd_adapter(0x10de, "NVIDIA GeForce RTX 4070"));
+        assert!(!amd_adapter(0x8086, "Intel(R) Arc(TM) A770 Graphics"));
+    }
+}
+
 #[cfg(test)]
 mod nvidia_driver_version_tests {
     use super::Host;
@@ -19811,5 +19849,67 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+/// Deduplicates upload buffers by key and sums each unique buffer's width once.
+fn dedup_buffers_by_key<T>(
+    buffers: impl IntoIterator<Item = T>,
+    mut key_of: impl FnMut(&T) -> usize,
+    mut bytes_of: impl FnMut(&T) -> usize,
+) -> (Vec<T>, usize) {
+    let mut seen = FastSet::default();
+    let mut unique = Vec::new();
+    let mut total_bytes = 0usize;
+    for buffer in buffers {
+        if seen.insert(key_of(&buffer)) {
+            total_bytes = total_bytes.saturating_add(bytes_of(&buffer));
+            unique.push(buffer);
+        }
+    }
+    (unique, total_bytes)
+}
+
+/// Deduplicates upload `ID3D12Resource` handles by raw COM pointer and retires
+/// them in one `retire_release` batch weighted by unique buffer bytes.
+fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
+    let (unique, bytes) = dedup_buffers_by_key(
+        buffers,
+        |b| b.as_raw() as usize,
+        |b| {
+            // SAFETY: live D3D12 buffer resource.
+            usize::try_from(unsafe { b.GetDesc() }.Width).unwrap_or(usize::MAX)
+        },
+    );
+    if !unique.is_empty() {
+        retire_release(bytes, unique);
+    }
+}
+
+#[cfg(test)]
+mod mips_retire_batch_tests {
+    use super::dedup_buffers_by_key;
+
+    #[test]
+    fn deduplicates_upload_buffers_and_counts_unique_bytes_once() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Buf {
+            ptr: usize,
+            bytes: usize,
+        }
+
+        let arena_a = Buf { ptr: 0x1000, bytes: 32 << 20 };
+        let own_b = Buf { ptr: 0x2000, bytes: 12 << 20 };
+        let arena_c = Buf { ptr: 0x3000, bytes: 32 << 20 };
+
+        let input = [arena_a, arena_a, own_b, arena_a, arena_c, own_b];
+        let (unique, total_bytes) = dedup_buffers_by_key(input, |b| b.ptr, |b| b.bytes);
+
+        assert_eq!(unique, vec![arena_a, own_b, arena_c]);
+        assert_eq!(total_bytes, (32 + 12 + 32) << 20);
+
+        let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
+        assert!(empty.is_empty());
+        assert_eq!(empty_bytes, 0);
     }
 }
