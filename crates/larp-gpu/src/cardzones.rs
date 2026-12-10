@@ -1029,7 +1029,7 @@ pub(crate) fn report() {
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+        all.iter().take(heaviest_count()).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
@@ -1303,4 +1303,11 @@ mod owner_landed_tests {
             assert!(summed(name).is_none(), "{name}");
         }
     }
+}
+
+/// How many of the heaviest kinds [`report`] names: `LARP_CARD_TIMES_TOP` (default 40), so a
+/// program that left the forty can still be found in the sums.
+fn heaviest_count() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("LARP_CARD_TIMES_TOP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(40))
 }
