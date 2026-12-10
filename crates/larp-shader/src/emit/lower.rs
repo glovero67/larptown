@@ -2686,7 +2686,35 @@ pub fn host_uses_wave32() -> bool {
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
     }
-    FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+    if FORCED_WAVE32.get() {
+        return true;
+    }
+    // (a program named in `LARP_WAVE64_PROGRAMS`: lowered for the host's waves of 64)
+    if wave64_program(super::by_hash::current_hash()) {
+        return false;
+    }
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+/// `LARP_WAVE64_PROGRAMS`: comma-separated program hashes (16 hex digits) lowered as on a host
+/// of 64-lane waves although the run uses waves of 32 (`LARP_HOST_WAVE=32`). A console wave64
+/// compute program whose wave is its unit of work (a tile) then runs as the console runs it, in
+/// one host wave, instead of two host waves exchanging through group memory. The host must run
+/// waves of 64 (AMD RDNA). Read once; part of the shader cache's key (`crate::SWITCHES`).
+fn wave64_program(hash: u64) -> bool {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    hash != 0
+        && LIST
+            .get_or_init(|| {
+                std::env::var("LARP_WAVE64_PROGRAMS")
+                    .map(|v| {
+                        v.split(',')
+                            .filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .contains(&hash)
 }
 
 thread_local! {
