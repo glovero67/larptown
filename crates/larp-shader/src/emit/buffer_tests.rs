@@ -3265,7 +3265,7 @@ mod gpu {
             code: pure_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
 
-        // At VIEW_LIMIT = 0: 0 t253 loads, only 1 UMin (rawBufferStore.i32 0x7fff_ffc0).
+        // At VIEW_LIMIT = 0: 0 t253 loads, no heap-index UMin.
         super::super::set_view_heap_limit(0);
         super::super::set_view_title_limit(0);
         let (pure_nolim, nolim_ops) = lower_program(&pure_native);
@@ -3276,10 +3276,10 @@ mod gpu {
         );
         let nolim_umins = nolim_ops.iter().filter(|o| *o == "binary.i32").count();
 
-        // At VIEW_LIMIT = 15, TITLE_LIMIT = 13 (heap_view_slot() = 14, NULL_SLOT = 15):
-        // - Raw SRV (`props == (11, 0)`, pure table) MUST omit UMin(15)!
-        // - Raw UAV (`props == (11 | 0x1000, 0)`) MUST keep UMin(15) (Guardrail B)!
-        // So total `binary.i32` increases by EXACTLY +1 (not +2).
+        // At VIEW_LIMIT = 15, TITLE_LIMIT = 13 (heap_view_slot() = 14, NULL_SLOT = 15),
+        // both list words clamp to the null slot, UMin(15): the raw SRV's
+        // (`props == (11, 0)`, pure table) as well as the raw UAV's. A list word is read
+        // at an offset the title computes, so neither is known to be in the heap.
         super::super::set_view_heap_limit(15);
         super::super::set_view_title_limit(13);
         let (pure_shader, lim_ops) = lower_program(&pure_native);
@@ -3291,8 +3291,8 @@ mod gpu {
         let lim_umins = lim_ops.iter().filter(|o| *o == "binary.i32").count();
         assert_eq!(
             lim_umins,
-            nolim_umins + 1,
-            "pure-table in_heap raw SRV must omit VIEW_LIMIT UMin while raw UAV keeps it (nolim={nolim_umins}, lim={lim_umins})"
+            nolim_umins + 2,
+            "pure-table raw SRV and raw UAV must both keep the VIEW_LIMIT UMin (nolim={nolim_umins}, lim={lim_umins})"
         );
 
         // 2. Mixed Table + ResourceHeap `Source::Phi` (`!through_tables(src, true)`):
@@ -3384,6 +3384,9 @@ mod gpu {
         //    - Packed shift 8 on pure-table raw UAV
         //    - Guardrail B: CONSTANTS_IN_HEAP | 2 on raw UAV clamps via UMin(15) to NULL_SLOT (slot 2 untouched!)
         //    - Mixed Table + ResourceHeap Phi fallback through t253
+        //    - A raw SRV list word past the heap reads the null view (slot 15 a null SRV
+        //      while `null_srv_at_limit` is set, else a null UAV)
+        let null_srv_at_limit = std::cell::Cell::new(false);
         let run_p3c1 = |host: &Host,
                         shader: &HostShader,
                         t252_words: &[u32],
@@ -3536,8 +3539,10 @@ mod gpu {
                 // Slot 1: raw UAV of `out_buf`; Slot 2: raw UAV of `sentinel_buf`.
                 device.CreateUnorderedAccessView(&out_buf, None::<&ID3D12Resource>, Some(&raw_uav), at(1));
                 device.CreateUnorderedAccessView(&sentinel_buf, None::<&ID3D12Resource>, Some(&raw_uav), at(2));
-                // Slot 15 (`VIEW_LIMIT`): null raw UAV.
-                device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&null_uav), at(15));
+                // Slot 15 (`VIEW_LIMIT`): null raw UAV, or the null raw SRV from above.
+                if !null_srv_at_limit.get() {
+                    device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&null_uav), at(15));
+                }
 
                 list.CopyBufferRegion(&out_buf, 0, &zeros, 0, 64);
                 list.CopyBufferRegion(&sentinel_buf, 0, &sentinel_init, 0, 64);
@@ -3717,6 +3722,19 @@ mod gpu {
             )
             .unwrap_or_else(|e| panic!("{label} mixed BYTES_IN_HEAP arm: {e}"));
             assert_eq!(out_inheap[0], 0x5555_0010, "{label}: mixed Phi BYTES_IN_HEAP arm mismatch");
+
+            // A raw SRV list word whose slot lies past the heap (a read one entry past a
+            // list finds whatever the title keeps there) reads the null view at
+            // VIEW_LIMIT, not slot `0x0FFF_FFF0` of a 16-slot heap. Slots 0, 3 and 14 hold
+            // `src_buf`, so a read of a live slot would not give 0.
+            null_srv_at_limit.set(true);
+            for word in [16u32, 0x0FFF_FFF0, (3 << 28) | 0x0FFF_FFF0] {
+                let (out, sentinel) = run_p3c1(&host, &pure_shader, &[word, 1], &poison_t253, 0, 0)
+                    .unwrap_or_else(|e| panic!("{label} raw SRV word {word:#010x} past the heap: {e}"));
+                assert_eq!(out[0], 0, "{label}: raw SRV word {word:#010x} past the heap must read the null view");
+                assert_eq!(sentinel, 0xDEAD_BEEF, "{label}: sentinel corrupted on word {word:#010x}");
+            }
+            null_srv_at_limit.set(false);
         }
     }
 

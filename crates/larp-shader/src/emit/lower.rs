@@ -12479,8 +12479,10 @@ impl<'a> Lower<'a> {
 
     /// Emits a descriptor heap handle, omitting the `VIEW_LIMIT` `UMin` clamp
     /// when `!sampler && bounded` (the caller has proved `index <= VIEW_LIMIT`:
-    /// either a pure-table `in_heap`-guarded raw SRV/constant view or a
-    /// `ResourceHeap` index already clamped to `view_title_limit() <= VIEW_LIMIT`).
+    /// a `ResourceHeap` index already clamped to `view_title_limit() <= VIEW_LIMIT`).
+    /// A slot read from a table's list is never bounded: the list word is read at
+    /// an offset the title computes, and the list view spans the whole scratch
+    /// chunk, so a read past a list yields any 28-bit slot.
     fn heap_handle(
         &mut self,
         block: usize,
@@ -12741,7 +12743,9 @@ impl<'a> Lower<'a> {
     /// The heap slot of the view handle with `props` that `index`, the
     /// word of `src`, makes, in the current block, together with whether the
     /// slot is already statically bounded to `<= VIEW_LIMIT` (so
-    /// [`Self::heap_handle`] may omit `UMin(slot, VIEW_LIMIT)`).
+    /// [`Self::heap_handle`] may omit `UMin(slot, VIEW_LIMIT)`): only a
+    /// `ResourceHeap` index is; a list word is whatever the title's offset
+    /// reads, and keeps the clamp to the null slot.
     ///
     /// A raw handle of a shader view (`props == (11, 0)`) read through a
     /// table's list takes the word either way ([`Self::in_heap`]): the heap
@@ -12769,10 +12773,6 @@ impl<'a> Lower<'a> {
                 return (index, false);
             }
             return (index, heap_bounded(self));
-        }
-        if self.through_tables(src, true) {
-            let bounded = vl == 0 || super::shader::heap_view_slot() <= vl;
-            return (self.in_heap(index).1, bounded);
         }
         if self.through_tables(src, false) {
             return (self.in_heap(index).1, false);
@@ -12945,9 +12945,9 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let (in_heap, slot, offset) = self.in_heap(entry);
         let at = self.s.m.select(c, in_heap, offset, zero);
-        let vl = super::shader::view_heap_limit();
-        let bounded = vl == 0 || super::shader::heap_view_slot() <= vl;
-        let h = self.heap_handle(c, slot, false, per_lane, (11, 0), bounded);
+        // (`slot` is a list word's low 28 bits where it is not the heap view's:
+        // clamped to the null slot like every other list word, see `listed`.)
+        let h = self.heap_handle(c, slot, false, per_lane, (11, 0), false);
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
         }
