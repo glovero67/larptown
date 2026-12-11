@@ -1,0 +1,44 @@
+# Starts larp with the larptown performance settings for AMD RDNA 2.
+# Usage: .\scripts\run-perf.ps1 -Game '<game folder>\game_scarlett_master.exe' [-Larp '<folder>\larp.exe'] [-Scale 0.5] [-FsrPath '<fsr folder>']
+# Every switch below is opt-in in the code; see docs/environment-variables.md for each one.
+param(
+    [Parameter(Mandatory)][string]$Game,
+    [string]$Larp = (Join-Path $PSScriptRoot '..\target\release\larp.exe'),
+    [string]$Scale = '0.5',
+    [string]$FsrPath = '',
+    [string]$Console = 'series-x'
+)
+if (-not (Test-Path $Larp)) { "larp.exe not found at $Larp (build with: cargo build --release -p larp)"; exit 1 }
+if (-not (Test-Path $Game)) { "game executable not found at $Game"; exit 1 }
+
+# Start clean: no LARP_* left over from an earlier launch in this shell.
+Get-ChildItem env: | Where-Object { $_.Name -like 'LARP_*' } | ForEach-Object { Remove-Item "env:$($_.Name)" }
+
+$settings = [ordered]@{
+    # Frame-rate cap the title aims for.
+    LARP_FRAME_RATE        = '60'
+    # FSR render scale (0.5 = performance, 1.0 = native).
+    LARP_UPSCALER_SCALE    = $Scale
+    # All shaders in 64-lane waves (measured faster on RDNA 2 at 0.5 and 1.0).
+    LARP_HOST_WAVE         = '64'
+    LARP_WAVE64_PROGRAMS   = '0903802745985664,0a5ecfee6b79e13b,12b0005a30bc18a9,136986812880cead,1aa247ed3653b616,1d44a723bdebbf27,240cb516c1af0bc3,2561af9577c47289,294e7cdd91ebd1f1,2cc4c197ee29e291,31d703207b51549a,40bc5fd052acfdf4,466ec41d3f9d24c0,55d2bce91ec9abcc,56f3bf2d9388e5a7,65de113e23fa4fdd,6f225b641c5b0708,804b342cb4b9d1e9,8dd8d739047fe557,a53a7977fe762268,a893b565f10994b2,ab5455fc6abb804f,abd7a22106898c66,b2711644ca5566cc,b4b0427232707598,b7953a05b189dfc1,bc76c37f9fa3672b,be14e72d86362031,c4183d3cbee28e8e,ce2378e5e8711aad,d3e5b737ea7cc150,d7db57731ada919b,e4a9f58e3acfcf7b,f8f712930c606707,191ecaed66eea3b1,eae3498e6553afa8'
+    # Console legacy multiplies as plain IEEE products (upstream #5136).
+    LARP_IEEE_MUL          = '1'
+    # Draws whose pipeline is not built yet are skipped instead of stalling the frame (upstream #2673).
+    LARP_ASYNC_PIPELINES   = '1'
+    # Log lines are written by their own thread, not the presenting one (removes periodic hitches).
+    LARP_LOG_ASYNC         = '1'
+    # Title textures keep their shader-resource layout (upstream #5502, reworked).
+    LARP_KEEP_SR_LAYOUT    = '1'
+    # CPU-written heaps and buffer objects in CPU-mapped card memory.
+    LARP_HEAP_DIRECT       = '1'
+    LARP_OBJECT_DIRECT     = '1'
+    # Loop-invariant hoisting for the heaviest compute program.
+    LARP_HOIST_PROGRAMS    = '39f0e9aeb156a61c'
+    # This compute shader runs faster translated than as its stock replacement on RDNA 2.
+    LARP_NATIVE_SHADERS    = '191ecaed66eea3b1'
+}
+if ($FsrPath) { $settings['LARP_FSR_PATH'] = $FsrPath }
+foreach ($k in $settings.Keys) { Set-Item "env:$k" $settings[$k]; "$k=$($settings[$k])" }
+
+& $Larp run $Game --execute --console $Console
