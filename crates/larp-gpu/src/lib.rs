@@ -132,9 +132,11 @@ mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
 mod tdr;
+mod threadcpu;
 mod texture;
 mod titleviews;
 pub mod planes;
+mod slowframe;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
