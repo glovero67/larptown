@@ -780,6 +780,9 @@ pub(crate) struct Dispatched {
     /// The title's depth and motion vector textures.
     pub depth: This,
     pub vectors: This,
+    /// The `FfxApiResourceState` the title states of each at the dispatch.
+    pub depth_state: u32,
+    pub vectors_state: u32,
     pub render: [u32; 2],
     pub upscale: [u32; 2],
     pub vectors_scale: [f32; 2],
@@ -935,11 +938,31 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
     crate::cardzones::own(list, CARD_INPUTS);
+    // `LARP_KEEP_SR_LAYOUT`: each from the layout the title states of it
+    // at the dispatch (shader-read with none stated) to the copy source
+    // layout and back, where that layout does not hold the copy's read.
+    let bracket = |resource: This, state: u32| {
+        if !crate::barriers::keep_sr_layout() {
+            return (Vec::new(), Vec::new());
+        }
+        let layout = if state == 0 {
+            crate::barriers::LAYOUT_SHADER_RESOURCE
+        } else {
+            crate::barriers::state_layout(crate::fsr::legacy_state(state))
+        };
+        let layout = crate::barriers::made_in(layout, crate::resource::depth_and_unordered(resource));
+        crate::barriers::bracket_read_copy(list, resource, crate::barriers::Start::Known(layout), crate::barriers::ACCESS_COPY_SOURCE)
+    };
+    let (mut to_copy, mut from_copy) = bracket(d.depth, d.depth_state);
+    let (there, back) = bracket(d.vectors, d.vectors_state);
+    to_copy.extend(there);
+    from_copy.extend(back);
     // SAFETY: an open host list; the title's two textures in the layouts
     // it hands them to its upscaler in, which shaders read and so a copy
-    // may (`crate::barriers`); our two, which every list leaves in their
-    // state of rest.
+    // may (`crate::barriers`; bracketed above where they do not); our two,
+    // which every list leaves in their state of rest.
     unsafe {
+        crate::barriers::record_textures(&list.list, &to_copy);
         list.list.ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -950,6 +973,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
+        crate::barriers::record_textures(&list.list, &from_copy);
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);

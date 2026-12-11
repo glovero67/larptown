@@ -1319,8 +1319,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
+        let (to_copy, from_copy) = crate::barriers::bracket_title_copy(list, src);
+        crate::barriers::record_textures(&list.list, &to_copy);
         // SAFETY: an open list and live textures.
         unsafe { list.list.CopyResource(to, from) };
+        crate::barriers::record_textures(&list.list, &from_copy);
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -1404,6 +1407,7 @@ extern "system" fn copy_texture_region(
     }
     let mut from = src;
     let _upload; // keeps the source alive while this call records it
+    let mut around = (Vec::new(), Vec::new());
     #[cfg(feature = "diagnostics")]
     let mut read = None;
     if src.kind == FOOTPRINT {
@@ -1445,6 +1449,7 @@ extern "system" fn copy_texture_region(
             crate::texture::used(src.resource);
         }
         uses(list, src.resource, COPY_SOURCE);
+        around = crate::barriers::bracket_title_copy(list, src.resource);
         from.resource = texture.as_raw().cast_const().cast();
     }
     uses(list, dst.resource, COPY_DEST);
@@ -1475,6 +1480,7 @@ extern "system" fn copy_texture_region(
         }
     }
     const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    crate::barriers::record_textures(&list.list, &around.0);
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
@@ -1487,6 +1493,7 @@ extern "system" fn copy_texture_region(
             host_box,
         )
     };
+    crate::barriers::record_textures(&list.list, &around.1);
 }
 
 /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
@@ -1599,6 +1606,8 @@ fn read_back(
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        let (to_copy, from_copy) = crate::barriers::bracket_title_copy(list, src.resource);
+        crate::barriers::record_textures(&list.list, &to_copy);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -1607,6 +1616,7 @@ fn read_back(
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
+        crate::barriers::record_textures(&list.list, &from_copy);
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
         return Ok(());
     }
@@ -1629,6 +1639,8 @@ fn read_back(
             src.resource, src.footprint.offset as u32, dst.resource, dst.footprint.offset
         )
     });
+    let (to_copy, from_copy) = crate::barriers::bracket_title_copy(list, src.resource);
+    crate::barriers::record_textures(&list.list, &to_copy);
     // SAFETY: an open list; both locations in the host's layout (asserted
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
@@ -1636,6 +1648,7 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
+    crate::barriers::record_textures(&list.list, &from_copy);
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
@@ -1664,6 +1677,17 @@ pub(crate) fn copy_into_block(
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    // `LARP_KEEP_SR_LAYOUT`: the title reads the texture in place here,
+    // with no barrier of its own for a copy: to the copy source layout and
+    // back where it stands in SHADER_RESOURCE (taken so where neither the
+    // list nor the lists submitted say).
+    let (to_copy, from_copy) = crate::barriers::bracket_read_copy(
+        list,
+        resource,
+        crate::barriers::Start::Guess(crate::barriers::LAYOUT_SHADER_RESOURCE),
+        crate::barriers::ACCESS_COPY_SOURCE,
+    );
+    crate::barriers::record_textures(&list.list, &to_copy);
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -1679,6 +1703,7 @@ pub(crate) fn copy_into_block(
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
+    crate::barriers::record_textures(&list.list, &from_copy);
     list.keep(buffer);
     true
 }
