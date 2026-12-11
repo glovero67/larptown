@@ -150,6 +150,9 @@ fn slot() -> Option<&'static Slot> {
 /// What [`doing`] returns: puts the slot back as it was when dropped.
 pub(crate) struct Noted {
     before: Option<(u32, u64, u64)>,
+    /// What is noted and since when, where slow frames are said
+    /// (`crate::slowframe`).
+    timed: Option<(Doing, std::time::Instant)>,
     /// The profiler's zone of it (`larp_tracy`).
     #[allow(dead_code)]
     zone: larp_tracy::Zone,
@@ -179,6 +182,9 @@ fn zone(what: Doing) -> larp_tracy::Zone {
 
 impl Drop for Noted {
     fn drop(&mut self) {
+        if let Some((what, since)) = self.timed {
+            crate::slowframe::waited(what, since);
+        }
         if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
             s.what.store(what, Relaxed);
             s.arg.store(arg, Relaxed);
@@ -192,8 +198,9 @@ impl Drop for Noted {
 /// line, the time from [`COARSE`].
 pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let zone = zone(what);
+    let timed = crate::slowframe::wait_begins(what).map(|since| (what, since));
     let Some(s) = slot() else {
-        return Noted { before: None, zone };
+        return Noted { before: None, timed, zone };
     };
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
@@ -201,7 +208,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
-    Noted { before: Some(before), zone }
+    Noted { before: Some(before), timed, zone }
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since
@@ -266,10 +273,12 @@ mod tests {
     }
 }
 
-/// Starts the thread that watches for stalls, once.
+/// Starts the thread that watches for stalls, once. It also says the
+/// threads' processor time (`crate::threadcpu`), for which alone it runs
+/// with `LARP_STALL_S=0`.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if after_s() == 0 {
+    if after_s() == 0 && !crate::threadcpu::on() {
         return;
     }
     ONCE.call_once(|| {
@@ -280,12 +289,14 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            let mut cpu = None;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
+                crate::threadcpu::tick(&mut cpu);
                 let now = crate::frame::current();
-                if now != frame {
+                if now != frame || after_s() == 0 {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     continue;
                 }
@@ -328,7 +339,7 @@ fn stacks(why: &str) {
 }
 
 /// The name a thread was given (`SetThreadDescription`), if any.
-fn name_of(thread: u32) -> String {
+pub(crate) fn name_of(thread: u32) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
     // SAFETY: a handle opened and closed here; the description is the
