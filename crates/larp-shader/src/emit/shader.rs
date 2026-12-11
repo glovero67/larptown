@@ -852,6 +852,9 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            if let Some(handles) = super::lower::hoist_program() {
+                self.m.hoist_to_entry(handles);
+            }
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
