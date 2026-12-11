@@ -20,6 +20,37 @@ developer or publisher.
 
 ---
 
+## larptown
+
+This repository (**larptown**) is a performance branch of LarpCity for **AMD RDNA 2** cards. The goal is native 4K at 30 fps, while every change must also help at FSR render scale 0.5.
+
+- `main`: the build in daily use. Same defaults as LarpCity; the speed-ups are opt-in switches.
+- `async-compute-q`: the title's own async compute on a real D3D12 compute queue (`LARP_COMPUTE_QUEUE=compute` with `LARP_SUBRENDER_WORKERS=5`), under test.
+
+To run with the measured settings, build (`cargo build --release -p larp`) and start:
+
+```powershell
+.\scripts\run-perf.ps1 -Game '<game folder>\game_scarlett_master.exe' -Scale 0.5
+```
+
+The script sets these switches (each is described in [docs/environment-variables.md](docs/environment-variables.md)):
+
+| Switch | What it does |
+| --- | --- |
+| `LARP_HOST_WAVE=64`, `LARP_WAVE64_PROGRAMS` | Shaders in 64-lane waves |
+| `LARP_IEEE_MUL=1` | Legacy multiplies as IEEE products (upstream #5136) |
+| `LARP_ASYNC_PIPELINES=1` | No stalls on pipelines not built yet (upstream #2673) |
+| `LARP_LOG_ASYNC=1` | Log writes off the presenting thread (removes periodic hitches) |
+| `LARP_KEEP_SR_LAYOUT=1` | Textures keep their shader-resource layout (upstream #5502) |
+| `LARP_HEAP_DIRECT=1`, `LARP_OBJECT_DIRECT=1` | CPU-written data in CPU-mapped card memory |
+| `LARP_HOIST_PROGRAMS=39f0e9aeb156a61c` | Loop-invariant hoisting for the heaviest compute program |
+| `LARP_NATIVE_SHADERS=191ecaed66eea3b1` | Keeps one shader translated (faster than its replacement on RDNA 2) |
+| `LARP_FRAME_RATE=60` | The title's frame-rate cap |
+
+The first start with these settings rebuilds the pipeline cache once.
+
+---
+
 ## Documentation Hub
 
 | Guide | What It Covers |
