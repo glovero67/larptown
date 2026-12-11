@@ -133,6 +133,36 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    let made = translation_of(container, id, translate);
+    if let (Ok(shader), Some(dir)) = (&made, dump_dir()) {
+        dump(dir, container, id, shader);
+    }
+    made
+}
+
+/// `LARP_DXIL_DUMP=<folder>`: every translation handed out (cached or made) is also written
+/// there as `<program hash>.<stage>.<id>`, the DXIL as the host gets it, once a run, for
+/// offline compiles (RGA) that name the program as `LARP_CARD_TIMES` does.
+fn dump_dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("LARP_DXIL_DUMP").map(PathBuf::from)).as_deref()
+}
+
+fn dump(dir: &std::path::Path, container: &[u8], id: &str, shader: &HostShader) {
+    let h = blake3::hash(container);
+    let hash = u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"));
+    let path = dir.join(format!("{hash:016x}.{:?}.{id}", shader.stage).to_lowercase());
+    if !path.exists() {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(path, &shader.dxil);
+    }
+}
+
+fn translation_of(
+    container: &[u8],
+    id: &'static str,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
     match CACHE.get() {
         Some(cache) => cached(
             cache,
