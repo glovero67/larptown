@@ -79,6 +79,20 @@ pub(crate) fn direct_wanted() -> bool {
     })
 }
 
+/// `LARP_TAKEN_DIRECT=1` (opt-in, default off): a taken buffer's copy with no
+/// readback in CPU-mapped card memory, written in place at a write lock's
+/// close where safe, by the buffer objects' rule (`crate::shadow::objdirect`).
+/// Read once.
+pub(crate) fn taken_direct_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_TAKEN_DIRECT").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        })
+    })
+}
+
 /// The heap an object of the class lies in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]

@@ -2104,6 +2104,31 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
+        // `LARP_TAKEN_DIRECT=1` (opt-in): a taken buffer with no readback, in
+        // card memory the CPU maps, written in place at its closes as a buffer
+        // object's copy is ([`objdirect`]). Not one of the alias pool's (its
+        // memory is shared with other resources there).
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        if taken
+            && crate::bufobj::taken_direct_wanted()
+            && !crate::poolheap::pools_buffer(start as usize, size)
+            && crate::copyback::readbacks::of(start as usize, len as usize).is_none()
+            && let Some((buffer, map)) = host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+        {
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, taken, mapped"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+            *shadow.watched.get_mut() = NOT_WATCHED;
+            shadow.owned = true;
+            shadow.taken = true;
+            shadow.object_direct = Some(Box::new(objdirect::Direct::new(map)));
+            OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            return Some(shadow);
+        }
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
             let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
             if buffer.is_none() {

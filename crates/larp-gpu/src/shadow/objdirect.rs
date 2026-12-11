@@ -73,7 +73,9 @@ pub(super) fn taken(shadow: &Shadow, number: u64) {
 /// memory's bytes written into the copy: true. False (nothing done): the
 /// caller queues the upload as before.
 pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
-    let (Some(d), Some(object)) = (&shadow.object_direct, &shadow.uploaded) else { return false };
+    // (A taken buffer's copy, `LARP_TAKEN_DIRECT`, has no buffer object.)
+    let Some(d) = &shadow.object_direct else { return false };
+    let object = shadow.uploaded.as_ref();
     let len = shadow.len as usize;
     let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     let (finished, cut) = (crate::host::finished(), crate::heapfeed::direct_cut());
@@ -100,14 +102,18 @@ pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
             beside.fill(0);
         }
         into.copy_from_slice(&beside);
-        crate::bufobj::sent(object, crate::bufobj::Sent::Close, &beside);
+        if let Some(object) = object {
+            crate::bufobj::sent(object, crate::bufobj::Sent::Close, &beside);
+        }
     }
     #[cfg(not(feature = "diagnostics"))]
     {
         if !crate::host::read_title(shadow.start as *const u8, into) {
             into.fill(0);
         }
-        crate::bufobj::sent(object, crate::bufobj::Sent::Close, into);
+        if let Some(object) = object {
+            crate::bufobj::sent(object, crate::bufobj::Sent::Close, into);
+        }
     }
     // (Drains the write-combining buffers before the lock goes.)
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
