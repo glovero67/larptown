@@ -224,15 +224,26 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             ),
         );
     }
+    // `LARP_KEEP_SR_LAYOUT`: the source to the copy source layout and back
+    // around the copy out of it, where it stands in SHADER_RESOURCE (taken
+    // so where neither the list nor the lists submitted say).
+    let (to_copy, from_copy) = crate::barriers::bracket_read_copy(
+        list,
+        source,
+        crate::barriers::Start::Guess(crate::barriers::LAYOUT_SHADER_RESOURCE),
+        crate::barriers::ACCESS_COPY_SOURCE,
+    );
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
+        crate::barriers::record_textures(&list.list, &to_copy);
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
+        crate::barriers::record_textures(&list.list, &from_copy);
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
