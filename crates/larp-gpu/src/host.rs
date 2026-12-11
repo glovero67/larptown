@@ -15064,7 +15064,9 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
-        self.frame_at(hwnd, std::time::Instant::now());
+        let now = std::time::Instant::now();
+        crate::slowframe::presented(now);
+        self.frame_at(hwnd, now);
     }
 
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
@@ -17420,6 +17422,8 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        use crate::slowframe::Span;
+        let mut lap = crate::slowframe::lap();
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -17467,7 +17471,9 @@ impl Host {
                 );
             }
         }
+        lap.mark(Span::Pre);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        lap.mark(Span::Lock);
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
@@ -17532,6 +17538,7 @@ impl Host {
                 }
             }
         }
+        lap.mark(Span::Remake);
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
@@ -17542,9 +17549,12 @@ impl Host {
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
+            lap.mark(Span::Fg);
             p.meter.frame(p.hwnd);
+            lap.mark(Span::Meter);
             return Some(false);
         }
+        lap.mark(Span::Fg);
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -17635,6 +17645,7 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            lap.mark(Span::Copy);
             let flown = match slot {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
@@ -17648,6 +17659,7 @@ impl Host {
                     0
                 }
             };
+            lap.mark(Span::Send);
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -17657,21 +17669,26 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            lap.mark(Span::Save);
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    lap.mark(Span::Slfg);
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
+                lap.mark(Span::Swap);
                 if streamline {
                     crate::slfg::after_present();
+                    lap.mark(Span::Slfg);
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
             p.meter.frame(p.hwnd);
+            lap.mark(Span::Meter);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
