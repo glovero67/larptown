@@ -65,15 +65,137 @@ pub fn init() {
         std::env::var("LARP_LOG").ok(),
         std::env::var("RUST_LOG").ok(),
     );
+    let queued = queued_wanted(std::env::var("LARP_LOG_ASYNC").ok().as_deref()) && queue::start();
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_writer(std::io::stderr),
+                .with_writer(queue::Maker { queued }),
         )
         .try_init();
+}
+
+/// Whether `LARP_LOG_ASYNC`'s value asks for lines written by a thread of
+/// their own (`1`; anything else, or unset: written by the thread that says
+/// them, as before).
+fn queued_wanted(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Writes every line said so far (`LARP_LOG_ASYNC=1`; nothing to do
+/// otherwise). For before the process ends on purpose.
+pub fn flush() {
+    queue::flush();
+}
+
+/// `LARP_LOG_ASYNC=1`: lines are written to stderr by the `larp-log` thread.
+///
+/// A write to stderr is one `WriteFile`, and with stderr sent to a file it
+/// was seen to block the thread that says the line for 30 to 330 ms (the
+/// frame meter's lines on the presenting thread: a hitch each). Queued, a
+/// line costs its thread a copy and a channel send. Lines keep their order.
+/// Warnings and errors still wait until they are written (and every line
+/// before them), a panic writes the queue first; what an abrupt end of the
+/// process can lose is the info lines of its last moments.
+mod queue {
+    use std::io::Write;
+    use std::sync::OnceLock;
+    use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
+    use std::time::Duration;
+
+    use tracing::{Level, Metadata};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    enum Message {
+        Line(Vec<u8>),
+        /// Answered once everything sent before it is written.
+        Written(SyncSender<()>),
+    }
+
+    static QUEUE: OnceLock<Sender<Message>> = OnceLock::new();
+
+    /// Starts the writing thread; false (lines stay direct) if it cannot.
+    pub(super) fn start() -> bool {
+        let (send, receive) = channel::<Message>();
+        let run = move || {
+            for message in receive {
+                match message {
+                    Message::Line(line) => {
+                        let _ = std::io::stderr().write_all(&line);
+                    }
+                    Message::Written(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        };
+        if std::thread::Builder::new().name("larp-log".into()).spawn(run).is_err() {
+            return false;
+        }
+        if QUEUE.set(send).is_err() {
+            return false;
+        }
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            flush();
+            before(info);
+        }));
+        true
+    }
+
+    /// Waits until the lines sent so far are written (two seconds at most:
+    /// an end of the process must not hang on a disk).
+    pub(super) fn flush() {
+        if let Some(queue) = QUEUE.get() {
+            let (done, written) = sync_channel(1);
+            if queue.send(Message::Written(done)).is_ok() {
+                let _ = written.recv_timeout(Duration::from_secs(2));
+            }
+        }
+    }
+
+    /// Where an event's line goes.
+    pub(super) struct Maker {
+        pub(super) queued: bool,
+    }
+
+    pub(super) struct Writer {
+        queued: bool,
+        /// A warning or an error: written before its thread goes on.
+        wait: bool,
+    }
+
+    impl<'a> MakeWriter<'a> for Maker {
+        type Writer = Writer;
+
+        fn make_writer(&'a self) -> Writer {
+            Writer { queued: self.queued, wait: false }
+        }
+
+        fn make_writer_for(&'a self, meta: &Metadata<'_>) -> Writer {
+            Writer { queued: self.queued, wait: *meta.level() <= Level::WARN }
+        }
+    }
+
+    impl Write for Writer {
+        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+            let sent = self.queued
+                && QUEUE.get().is_some_and(|queue| queue.send(Message::Line(line.to_vec())).is_ok());
+            if !sent {
+                return std::io::stderr().write(line);
+            }
+            if self.wait {
+                flush();
+            }
+            Ok(line.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 }
 
 /// The filter `LARP_LOG`'s value asks for, else `RUST_LOG`'s, else
@@ -121,6 +243,17 @@ mod tests {
             "larp_loader=trace,info"
         );
         assert_eq!(read(None, Some(" debug\r")), "debug");
+    }
+
+    #[test]
+    fn lines_are_queued_only_when_asked_with_1() {
+        use super::queued_wanted;
+        assert!(!queued_wanted(None));
+        assert!(!queued_wanted(Some("")));
+        assert!(!queued_wanted(Some("0")));
+        assert!(!queued_wanted(Some("true")));
+        assert!(queued_wanted(Some("1")));
+        assert!(queued_wanted(Some("1 ")));
     }
 
     #[test]
