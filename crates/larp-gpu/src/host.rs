@@ -3550,6 +3550,12 @@ pub(crate) struct HostList {
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
     entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    /// `LARP_KEEP_SR_LAYOUT`: the layouts a copy inside the list took a
+    /// texture to be in at the list's start, with no entry of the list's
+    /// to say ([`HostList::layouts_for_read_copy`]), and the access the
+    /// copy needs: checked when the list is submitted
+    /// ([`HostList::layouts_submitted`]).
+    assumed: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, Vec<([u32; 6], u32)>, u32)>>,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -3700,6 +3706,64 @@ pub(crate) struct Repeat {
     pub(crate) worked: bool,
 }
 
+/// The layouts `layouts` (the whole texture, or each subresource by its
+/// index) of a texture of `shape` (mips, slices, planes), one a subresource.
+fn each_layout(shape: [u32; 3], layouts: &[([u32; 6], u32)]) -> Vec<u32> {
+    let total = (shape[0].saturating_mul(shape[1]).saturating_mul(shape[2]) as usize).max(1);
+    match layouts {
+        [(sub, layout)] if *sub == crate::barriers::WHOLE => vec![*layout; total],
+        _ => layouts.iter().map(|l| l.1).collect(),
+    }
+}
+
+/// The layouts of a texture of `shape` that is in `begin` after the barrier
+/// entries `entries` (range, layout after) in order, as
+/// `crate::resource::HostTexture::stated` applies them; a range that
+/// reaches past the texture (a count of `u32::MAX`, all that remain) ends
+/// with it.
+fn layouts_after(shape: [u32; 3], begin: &[([u32; 6], u32)], entries: &[([u32; 6], u32)]) -> Vec<([u32; 6], u32)> {
+    if entries.is_empty() {
+        return begin.to_vec();
+    }
+    let [mips, slices, planes] = shape;
+    let mut each = each_layout(shape, begin);
+    for &(sub, layout) in entries {
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            each.fill(layout);
+        } else if sub[1] == 0 {
+            if let Some(l) = each.get_mut(sub[0] as usize) {
+                *l = layout;
+            }
+        } else {
+            for plane in sub[4]..sub[4].saturating_add(sub[5]).min(planes) {
+                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
+                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
+                        let at = u64::from(mip) + u64::from(slice) * u64::from(mips) + u64::from(plane) * u64::from(mips) * u64::from(slices);
+                        if let Some(l) = each.get_mut(at as usize) {
+                            *l = layout;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match each.first() {
+        Some(&first) if each.iter().all(|&l| l == first) => vec![(crate::barriers::WHOLE, first)],
+        _ => each.into_iter().enumerate().map(|(i, l)| ([i as u32, 0, 0, 0, 0, 0], l)).collect(),
+    }
+}
+
+/// `LARP_KEEP_SR_LAYOUT`: the first subresource of a texture of `shape`
+/// that a copy needing `access` took to be in one layout (`assumed`) and
+/// that is in another (`actual`), where that changes the barriers around
+/// the copy (both hold the access: none either way): the two layouts.
+fn misassumed(shape: [u32; 3], assumed: &[([u32; 6], u32)], actual: &[([u32; 6], u32)], access: u32) -> Option<(u32, u32)> {
+    each_layout(shape, assumed)
+        .into_iter()
+        .zip(each_layout(shape, actual))
+        .find(|&(took, is)| took != is && !(crate::barriers::holds(took, access) && crate::barriers::holds(is, access)))
+}
+
 /// What a list does with a title texture ([`HostList::named`]).
 struct Named {
     /// Held until the list is reset.
@@ -3713,11 +3777,15 @@ struct Named {
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     write: bool,
+    /// The layer takes it to a copy layout and back inside the list, around
+    /// a copy that reads it ([`HostList::bracketed`]): a layout change that
+    /// is not the title's ([`TexUse::bracket`]).
+    bracket: bool,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, write: false, bracket: false }
     }
 }
 
@@ -5755,7 +5823,9 @@ impl Touch {
         };
         for list in runs {
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                let u = t.textures.entry(key).or_insert(TexUse { write: false, bracket: false });
+                u.write |= n.write;
+                u.bracket |= n.bracket;
             }
             {
                 let deferred = list.deferred();
@@ -8066,6 +8136,7 @@ impl Host {
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
+                assumed: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
@@ -12182,6 +12253,7 @@ impl HostList {
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.assumed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
@@ -12317,9 +12389,74 @@ impl HostList {
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     fn layouts_submitted(&self) {
+        // `LARP_KEEP_SR_LAYOUT`: what the list's copies took a texture's
+        // layout at the list's start to be, against what it is.
+        for (copy, assumed, access) in self.assumed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if let Some((took, is)) = misassumed(copy.shape(), assumed, &copy.layouts(), *access) {
+                static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::warn!(
+                        took,
+                        is,
+                        shape = ?copy.shape(),
+                        count = n,
+                        "title barriers (LARP_KEEP_SR_LAYOUT): a copy inside a title list took its source texture to be in \
+                         one layout at the list's start, and a list submitted since left it in another; its barriers \
+                         around the copy name the wrong layout, or none where one was due (counted)"
+                    );
+                }
+            }
+        }
         for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             copy.stated(*sub, *layout);
         }
+    }
+
+    /// `LARP_KEEP_SR_LAYOUT`: the host layout of each subresource of `copy`
+    /// where the list's recording stands, for a copy that reads it there
+    /// with `access` (`crate::barriers::bracket_in_list`): the list's own
+    /// barrier entries of it applied in order over `start`, the layout of
+    /// what none names. Where no entry of the list's names the texture and
+    /// `start` is a guess, it is kept for the check at the list's
+    /// submission ([`HostList::layouts_submitted`]).
+    pub(crate) fn layouts_for_read_copy(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        start: crate::barriers::Start,
+        access: u32,
+    ) -> Vec<([u32; 6], u32)> {
+        let in_list: Vec<([u32; 6], u32)> = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(held, _, _)| std::sync::Arc::ptr_eq(held, copy))
+            .map(|(_, sub, layout)| (*sub, *layout))
+            .collect();
+        let begin = match start {
+            crate::barriers::Start::Known(layout) => vec![(crate::barriers::WHOLE, layout)],
+            crate::barriers::Start::Guess(guess) => {
+                let begin: Vec<([u32; 6], u32)> = copy
+                    .layouts()
+                    .into_iter()
+                    .map(|(sub, layout)| (sub, if crate::barriers::is_read_layout(layout) { layout } else { guess }))
+                    .collect();
+                if in_list.is_empty() {
+                    self.assumed.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), begin.clone(), access));
+                }
+                begin
+            }
+        };
+        layouts_after(copy.shape(), &begin, &in_list)
+    }
+
+    /// The layer takes `copy` to a copy layout and back inside the list
+    /// (`crate::barriers::bracket_in_list`): named so for the order between
+    /// the host queues ([`Touch`]).
+    pub(crate) fn bracketed(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).bracket = true;
     }
 
     /// The host layout `copy` is in at this point of the list's recording:
@@ -19719,6 +19856,7 @@ pub(crate) mod pix_test_support {
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
+            assumed: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
@@ -19983,5 +20121,90 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod layouts_after_tests {
+    use super::{each_layout, layouts_after, misassumed};
+    use crate::barriers::{ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_COPY_SOURCE, LAYOUT_SHADER_RESOURCE, WHOLE};
+
+    const GENERIC_READ: u32 = 1;
+    const RENDER_TARGET: u32 = 2;
+
+    #[test]
+    fn entries_apply_in_order_over_the_start() {
+        // None: the start as it is.
+        assert_eq!(layouts_after([2, 1, 1], &[(WHOLE, GENERIC_READ)], &[]), vec![(WHOLE, GENERIC_READ)]);
+        // A whole entry wins whatever the start.
+        assert_eq!(
+            layouts_after([2, 1, 1], &[(WHOLE, RENDER_TARGET)], &[(WHOLE, LAYOUT_SHADER_RESOURCE)]),
+            vec![(WHOLE, LAYOUT_SHADER_RESOURCE)],
+        );
+        // One subresource by its index; the others keep the start.
+        let begin = [([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE), ([1, 0, 0, 0, 0, 0], GENERIC_READ), ([2, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE)];
+        assert_eq!(
+            layouts_after([3, 1, 1], &begin, &[([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE)]),
+            vec![([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE), ([1, 0, 0, 0, 0, 0], GENERIC_READ), ([2, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE)],
+        );
+        // A range: mip 1 of both slices of a 2 x 2 texture is subresources 1 and 3.
+        assert_eq!(
+            layouts_after([2, 2, 1], &[(WHOLE, LAYOUT_SHADER_RESOURCE)], &[([1, 1, 0, 2, 0, 1], GENERIC_READ)]),
+            vec![
+                ([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ([1, 0, 0, 0, 0, 0], GENERIC_READ),
+                ([2, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ([3, 0, 0, 0, 0, 0], GENERIC_READ),
+            ],
+        );
+        // Entries that leave every subresource in one layout: the whole texture.
+        assert_eq!(
+            layouts_after([2, 1, 1], &[(WHOLE, RENDER_TARGET)], &[([0, 0, 0, 0, 0, 0], GENERIC_READ), ([1, 0, 0, 0, 0, 0], GENERIC_READ)]),
+            vec![(WHOLE, GENERIC_READ)],
+        );
+    }
+
+    #[test]
+    fn a_range_of_all_that_remain_ends_with_the_texture() {
+        // Counts of u32::MAX from a first mip, slice and plane other than 0:
+        // no overflow, and the subresources from there on.
+        let all = u32::MAX;
+        assert_eq!(
+            layouts_after([2, 2, 2], &[(WHOLE, LAYOUT_SHADER_RESOURCE)], &[([1, all, 1, all, 1, all], GENERIC_READ)]),
+            (0..8).map(|i| ([i, 0, 0, 0, 0, 0], if i == 7 { GENERIC_READ } else { LAYOUT_SHADER_RESOURCE })).collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            layouts_after([3, 1, 2], &[(WHOLE, LAYOUT_SHADER_RESOURCE)], &[([0, all, 0, all, 0, all], LAYOUT_COMMON)]),
+            vec![(WHOLE, LAYOUT_COMMON)],
+        );
+        // A first index past the texture names nothing.
+        assert_eq!(
+            layouts_after([1, 1, 1], &[(WHOLE, LAYOUT_SHADER_RESOURCE)], &[([all - 1, 2, 0, 1, 0, 1], GENERIC_READ)]),
+            vec![(WHOLE, LAYOUT_SHADER_RESOURCE)],
+        );
+    }
+
+    #[test]
+    fn a_stale_start_is_found_where_it_changes_the_bracket() {
+        let whole = |layout| vec![(WHOLE, layout)];
+        // The same, or two layouts that both hold the copy's read: nothing.
+        assert_eq!(misassumed([1, 1, 1], &whole(LAYOUT_SHADER_RESOURCE), &whole(LAYOUT_SHADER_RESOURCE), ACCESS_COPY_SOURCE), None);
+        assert_eq!(misassumed([1, 1, 1], &whole(GENERIC_READ), &whole(LAYOUT_COMMON), ACCESS_COPY_SOURCE), None);
+        // No bracket where one was due, and a bracket from a layout it is not in.
+        assert_eq!(
+            misassumed([1, 1, 1], &whole(GENERIC_READ), &whole(LAYOUT_SHADER_RESOURCE), ACCESS_COPY_SOURCE),
+            Some((GENERIC_READ, LAYOUT_SHADER_RESOURCE)),
+        );
+        assert_eq!(
+            misassumed([1, 1, 1], &whole(LAYOUT_SHADER_RESOURCE), &whole(RENDER_TARGET), ACCESS_COPY_SOURCE),
+            Some((LAYOUT_SHADER_RESOURCE, RENDER_TARGET)),
+        );
+        // The whole texture against each subresource.
+        let each = [([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE), ([1, 0, 0, 0, 0, 0], GENERIC_READ)];
+        assert_eq!(each_layout([2, 1, 1], &whole(LAYOUT_SHADER_RESOURCE)), vec![LAYOUT_SHADER_RESOURCE; 2]);
+        assert_eq!(
+            misassumed([2, 1, 1], &whole(LAYOUT_SHADER_RESOURCE), &each, ACCESS_COPY_SOURCE),
+            Some((LAYOUT_SHADER_RESOURCE, GENERIC_READ)),
+        );
     }
 }
