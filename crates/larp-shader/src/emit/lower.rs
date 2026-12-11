@@ -2696,6 +2696,27 @@ pub fn host_uses_wave32() -> bool {
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
+/// `LARP_FIRST_LANE_PROGRAMS`: comma-separated program hashes (16 hex digits) of compute programs
+/// whose heap indices are scalarized as a pixel program's are ([`heap_first_lane_enabled`]):
+/// for a program whose indices are uniform per wave, so the host compiler keeps its descriptors
+/// scalar. Read once; part of the shader cache's key (`crate::SWITCHES`).
+pub(super) fn first_lane_program() -> bool {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    let hash = super::by_hash::current_hash();
+    hash != 0
+        && LIST
+            .get_or_init(|| {
+                std::env::var("LARP_FIRST_LANE_PROGRAMS")
+                    .map(|v| {
+                        v.split(',')
+                            .filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .contains(&hash)
+}
+
 /// `LARP_WAVE64_PROGRAMS`: comma-separated program hashes (16 hex digits) lowered as on a host
 /// of 64-lane waves although the run uses waves of 32 (`LARP_HOST_WAVE=32`). A console wave64
 /// compute program whose wave is its unit of work (a tile) then runs as the console runs it, in
