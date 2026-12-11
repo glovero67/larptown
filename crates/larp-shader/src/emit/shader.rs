@@ -738,7 +738,7 @@ impl Shader {
         // Limited to pixel shaders so compute shaders keep per-lane values intact
         // (iceboerg00/larp-amd `5d7f95f`).
         let index = if first_lane
-            && self.pixel
+            && (self.pixel || super::lower::first_lane_program())
             && !nonuniform
             && !matches!(index, V::Const(_))
             && !super::lower::in_lane_pairs()
