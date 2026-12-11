@@ -179,6 +179,12 @@ pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
     found
 }
 
+/// Whether the host copy of the buffer at `address` of `size` bytes would be
+/// placed in the alias pool's heap ([`buffer`]), not counted.
+pub(crate) fn pools_buffer(address: usize, size: u64) -> bool {
+    place(address, &buffer_desc(size)).is_some()
+}
+
 /// A placement the host refused: the caller made the copy on its own.
 pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
