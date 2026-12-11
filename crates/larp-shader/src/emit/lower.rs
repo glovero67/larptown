@@ -2696,6 +2696,26 @@ pub fn host_uses_wave32() -> bool {
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
+/// `LARP_HOIST_PROGRAMS`: comma-separated program hashes (16 hex digits, or `all`) whose table
+/// reads and their index arithmetic are moved into the entry block before the clean-up passes
+/// (`bitcode::opt` `hoist_to_entry`); `LARP_HOIST_HANDLES=1` moves the heap handles made from
+/// them too. `Some(handles)` for the program being translated. Read once; part of the shader
+/// cache's key (`crate::SWITCHES`).
+pub(super) fn hoist_program() -> Option<bool> {
+    static LIST: std::sync::OnceLock<(bool, Vec<u64>, bool)> = std::sync::OnceLock::new();
+    let (all, list, handles) = LIST.get_or_init(|| {
+        let v = std::env::var("LARP_HOIST_PROGRAMS").unwrap_or_default();
+        let all = v.trim().eq_ignore_ascii_case("all");
+        let list = v
+            .split(',')
+            .filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok())
+            .collect();
+        (all, list, std::env::var("LARP_HOIST_HANDLES").is_ok_and(|v| v.trim() == "1"))
+    });
+    let hash = super::by_hash::current_hash();
+    (*all || (hash != 0 && list.contains(&hash))).then_some(*handles)
+}
+
 /// `LARP_FIRST_LANE_PROGRAMS`: comma-separated program hashes (16 hex digits) of compute programs
 /// whose heap indices are scalarized as a pixel program's are ([`heap_first_lane_enabled`]):
 /// for a program whose indices are uniform per wave, so the host compiler keeps its descriptors
