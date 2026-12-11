@@ -1266,9 +1266,175 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// The sync bits a compute list's barriers take: every stage but the
+/// graphics ones (draw, index input, vertex and pixel shading, depth,
+/// targets, resolve), the clear of an unordered view and video. (These
+/// sets and [`compute_layout`] are what the D3D12 runtime takes in a
+/// compute list: with any other bit or layout the list does not close,
+/// tried bit by bit on the software adapter.)
+const COMPUTE_SYNC: u32 = SYNC_ALL
+    | SYNC_COMPUTE_SHADING
+    | SYNC_RAYTRACING
+    | SYNC_COPY
+    | SYNC_EXECUTE_INDIRECT
+    | SYNC_ALL_SHADING
+    | SYNC_NON_PIXEL_SHADING
+    | SYNC_EMIT_RTAS_INFO
+    | SYNC_BUILD_RTAS
+    | SYNC_COPY_RTAS;
+const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
+const SYNC_EMIT_RTAS_INFO: u32 = 0x4000;
+/// The access bits they take: what a compute shader, a copy or an
+/// acceleration structure's build reads and writes.
+const COMPUTE_ACCESS: u32 = ACCESS_CONSTANT_BUFFER
+    | ACCESS_UNORDERED_ACCESS
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_INDIRECT_ARGUMENT
+    | ACCESS_COPY_DEST
+    | ACCESS_COPY_SOURCE
+    | ACCESS_RTAS_READ
+    | ACCESS_RTAS_WRITE;
+
+/// Whether a compute list's barriers name texture layout `layout`: the
+/// layouts of no queue's own that a compute shader or a copy uses, and the
+/// compute queue's own (24 to 29). Not a target's, a depth target's, a
+/// resolve's, a shading-rate image's or the direct queue's own.
+fn compute_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_UNDEFINED
+            | LAYOUT_COMMON
+            | LAYOUT_GENERIC_READ
+            | LAYOUT_UNORDERED_ACCESS
+            | LAYOUT_SHADER_RESOURCE
+            | LAYOUT_COPY_SOURCE
+            | LAYOUT_COPY_DEST
+            | 24..=29
+    )
+}
+
+/// One side of a barrier, `(sync, access)`, as a compute list takes it
+/// (`None`: as it is). A sync that names a graphics stage becomes ALL,
+/// which waits for at least as much; the access loses the bits of the
+/// graphics stages, which nothing a compute list runs has (none left:
+/// any access).
+fn compute_side(sync: u32, access: u32) -> Option<(u32, u32)> {
+    let narrowed = if access == ACCESS_NO_ACCESS { access } else { access & COMPUTE_ACCESS };
+    // (Any access goes with every stage.)
+    let widened = if sync & !COMPUTE_SYNC != 0 || (narrowed == ACCESS_COMMON && access != ACCESS_COMMON) { SYNC_ALL } else { sync };
+    ((narrowed, widened) != (access, sync)).then_some((widened, narrowed))
+}
+
+/// A texture barrier of a compute list's that names a layout of the
+/// graphics stages ([`compute_layout`]), which a compute list cannot
+/// record: kept for a list of the graphics queue's
+/// (`crate::host::Host::moved_send`), ahead of the submission where the
+/// texture leaves such a layout (the compute list finds it in the layout
+/// it uses), behind it where it only enters one. The texture is held by
+/// the list that recorded the barrier until its reset, which also forgets
+/// the barrier if the list was not submitted ([`forget_moved`]).
+struct Moved {
+    list: usize,
+    ahead: bool,
+    barrier: Texture,
+}
+
+// SAFETY: the barrier's borrowed texture is held by the host list it was
+// recorded for until that list is reset, on whichever thread.
+unsafe impl Send for Moved {}
+
+static MOVED: std::sync::Mutex<Vec<Moved>> = std::sync::Mutex::new(Vec::new());
+/// How many [`MOVED`] holds (not to lock it for nothing), and how many
+/// were ever moved, for the warning.
+static MOVED_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MOVED_EVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The barriers moved off the compute list at `list` (its raw pointer)
+/// since they were last taken or forgotten: those for ahead of its
+/// submission and those for behind it, each in recorded order.
+pub(crate) fn take_moved(list: usize) -> Option<[Vec<Texture>; 2]> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if MOVED_HELD.load(Relaxed) == 0 {
+        return None;
+    }
+    let mut moved = MOVED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = [Vec::new(), Vec::new()];
+    moved.retain(|m| {
+        if m.list == list {
+            out[usize::from(!m.ahead)].push(m.barrier);
+        }
+        m.list != list
+    });
+    MOVED_HELD.store(moved.len(), Relaxed);
+    (!(out[0].is_empty() && out[1].is_empty())).then_some(out)
+}
+
+/// The compute list at `list` is recorded anew: what was moved off its
+/// last recording and not taken goes with it.
+pub(crate) fn forget_moved(list: usize) {
+    let _ = take_moved(list);
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
+/// Into a compute list (`crate::queues::real_compute`) as such a list
+/// takes them: a global barrier that names a graphics stage becomes the
+/// full one ([`FULL`]); a texture barrier's sides are narrowed
+/// ([`compute_side`]); one between layouts a compute list does not name
+/// is not recorded here but moved to the graphics queue ([`Moved`]).
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if crate::queues::compute_list(list7) {
+        record_compute(list7, globals, textures);
+    } else {
+        record_plain(list7, globals, textures);
+    }
+}
+
+/// [`record`] into a compute list.
+fn record_compute(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    let globals: Vec<Global> = globals
+        .iter()
+        .map(|g| {
+            let changed = (0..2).any(|side| compute_side(g.sync[side], g.access[side]).is_some());
+            if changed { FULL } else { *g }
+        })
+        .collect();
+    let mut here: Vec<Texture> = Vec::with_capacity(textures.len());
+    for t in textures {
+        if compute_layout(t.layout[0]) && compute_layout(t.layout[1]) {
+            let mut t = *t;
+            for side in 0..2 {
+                if let Some((sync, access)) = compute_side(t.sync[side], t.access[side]) {
+                    (t.sync[side], t.access[side]) = (sync, access);
+                }
+            }
+            here.push(t);
+            continue;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let ahead = !compute_layout(t.layout[0]);
+        let ever = MOVED_EVER.fetch_add(1, Relaxed) + 1;
+        if ever.is_power_of_two() {
+            tracing::warn!(
+                from = t.layout[0],
+                to = t.layout[1],
+                ahead,
+                count = ever,
+                "compute queue (LARP_COMPUTE_QUEUE=compute): a texture barrier of a compute list names a layout of the \
+                 graphics stages; it is moved to the graphics queue, ahead of the list's submission or behind it"
+            );
+        }
+        let mut moved = MOVED.lock().unwrap_or_else(|e| e.into_inner());
+        moved.push(Moved { list: list7.as_raw() as usize, ahead, barrier: *t });
+        MOVED_HELD.store(moved.len(), Relaxed);
+    }
+    if !(globals.is_empty() && here.is_empty()) {
+        record_plain(list7, &globals, &here);
+    }
+}
+
+/// [`record`], the barriers as they are.
+fn record_plain(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -2173,5 +2339,145 @@ mod tests {
             let closed = unsafe { list7.Close() };
             assert!(closed.is_ok(), "the list with the scoped waits (ray tracing {raytracing}) does not close: {closed:?}");
         }
+    }
+
+    #[test]
+    fn a_compute_lists_barrier_sides_lose_the_graphics_stages() {
+        // As they are: what a compute list takes.
+        assert_eq!(compute_side(SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS), None);
+        assert_eq!(compute_side(SYNC_ALL, ACCESS_COMMON), None);
+        assert_eq!(compute_side(SYNC_NONE, ACCESS_NO_ACCESS), None);
+        assert_eq!(compute_side(SYNC_ALL_SHADING | SYNC_COPY, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE), None);
+        // A graphics stage in the sync: every stage.
+        assert_eq!(compute_side(0x10 | SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE), Some((SYNC_ALL, ACCESS_SHADER_RESOURCE)));
+        assert_eq!(compute_side(SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS), Some((SYNC_ALL, ACCESS_UNORDERED_ACCESS)));
+        // A graphics stage's access goes; with none left, any access of every stage.
+        assert_eq!(
+            compute_side(SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE | 0x40),
+            Some((SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE))
+        );
+        assert_eq!(compute_side(SYNC_COMPUTE_SHADING, ACCESS_DEPTH_STENCIL_WRITE), Some((SYNC_ALL, ACCESS_COMMON)));
+        for layout in [LAYOUT_UNDEFINED, 0, 1, 3, 6, 7, 8, 24, 25, 26, 27, 28, 29] {
+            assert!(compute_layout(layout), "{layout}");
+        }
+        for layout in [2, 4, 5, 9, 10, 11, 18, 19, 20, 21, 22, 23, LAYOUT_DISPLAYED] {
+            assert!(!compute_layout(layout), "{layout}");
+        }
+    }
+
+    /// Barriers with the graphics stages' sync, access and layouts, and the
+    /// legacy read states a compute list keeps, recorded as for a compute
+    /// list into one of the software adapter's: the list closes (the D3D12
+    /// runtime refuses a compute list any of what is taken out), and the
+    /// barriers between layouts of the graphics stages are kept for the
+    /// graphics queue.
+    #[test]
+    fn warp_closes_a_compute_list_with_the_barriers_as_recorded_for_it() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+
+        // SAFETY: a device and a compute list of the software adapter's.
+        let setup = unsafe {
+            (|| -> windows::core::Result<(ID3D12Device10, ID3D12CommandAllocator, ID3D12GraphicsCommandList7)> {
+                let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?.EnumWarpAdapter()?;
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+                let device = device.expect("device").cast::<ID3D12Device10>()?;
+                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+                let list: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &alloc, None)?;
+                Ok((device, alloc, list))
+            })()
+        };
+        let (device, _alloc, list7) = match setup {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("no software adapter with enhanced barriers ({e}): skipped");
+                return;
+            }
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let buffer_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 65536,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a texture and a buffer of the live device's.
+        unsafe {
+            device
+                .CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, None, None, None, &mut tex)
+                .expect("a texture in the unordered-access layout");
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+                .expect("a buffer");
+        }
+        let (tex, buffer) = (tex.expect("texture"), buffer.expect("buffer"));
+        let texture = |sync: [u32; 2], access: [u32; 2], layout: [u32; 2]| Texture {
+            sync,
+            access,
+            layout,
+            resource: tex.as_raw(),
+            sub: WHOLE,
+            flags: 0,
+        };
+        let key = list7.as_raw() as usize;
+        forget_moved(key);
+        // Globals as the title's pending syncs give them (pixel shading,
+        // targets, index input), and the layer's scoped copy wait.
+        let globals = [
+            Global { sync: [0x10 | 0x40 | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [0x8 | ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS] },
+            Global { sync: [SYNC_INDEX_INPUT, SYNC_ALL], access: [ACCESS_INDEX_BUFFER, ACCESS_COMMON] },
+            Wait::BufferCopyBefore.global_for(true, false),
+            FULL,
+        ];
+        let textures = [
+            // Unordered access to the read layout the layer gives a shader
+            // read, with a depth read's access and pixel shading's sync.
+            texture(
+                [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING | 0x10 | SYNC_COPY],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | 0x40],
+                [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ],
+            ),
+            // Into a target's layout: behind the submission, on the graphics queue.
+            texture([SYNC_ALL, 0x40], [ACCESS_COMMON, 0x8], [LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET]),
+            // Out of one: ahead of it.
+            texture([0x40, SYNC_COMPUTE_SHADING], [0x8, ACCESS_UNORDERED_ACCESS], [LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS]),
+        ];
+        record_compute(&list7, &globals, &textures);
+        let read = D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_GENERIC_READ.0 & crate::host::COMPUTE_STATES);
+        // SAFETY: an open list and a live buffer in the common state.
+        let closed = unsafe {
+            list7.ResourceBarrier(&[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list7.ResourceBarrier(&[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+            list7.ResourceBarrier(&[crate::host::transition(&buffer, read, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list7.Close()
+        };
+        assert!(closed.is_ok(), "the compute list does not close: {closed:?}");
+        let [ahead, behind] = take_moved(key).expect("the two barriers of a target's layout are moved");
+        assert_eq!(ahead.iter().map(|t| t.layout).collect::<Vec<_>>(), [[LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS]]);
+        assert_eq!(behind.iter().map(|t| t.layout).collect::<Vec<_>>(), [[LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET]]);
+        assert_eq!((ahead[0].sync, ahead[0].access), ([0x40, SYNC_COMPUTE_SHADING], [0x8, ACCESS_UNORDERED_ACCESS]));
+        assert!(take_moved(key).is_none());
     }
 }

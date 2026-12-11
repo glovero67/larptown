@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +74,74 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// `LARP_COMPUTE_QUEUE=compute`: host queue [`COMPUTE`] is a compute queue
+/// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`), not a second direct one.
+fn parse_compute_queue(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim().eq_ignore_ascii_case("compute"))
+}
+
+/// Whether host queue [`COMPUTE`] is a compute queue
+/// (`LARP_COMPUTE_QUEUE=compute`, with two host queues). Then the lists
+/// that queue runs are compute lists ([`list_kind`], [`kind_of`]): the
+/// host lists of the title's compute lists, their preludes and lists
+/// behind, the title's waits recorded again and the compare of card
+/// copies. What the layer records into them is what a compute list takes:
+/// no state of the graphics stages in a barrier (`crate::barriers`
+/// `record`: sync and access narrowed in place, a texture barrier to or
+/// from a layout of the graphics stages moved to a list of the graphics
+/// queue's, `crate::host::Host::moved_send`), no legacy state of them
+/// (`crate::host::HostList::state_here`), no draw, clear, resolve or
+/// fixed-function state (`crate::host::HostList::graphics_only`).
+pub(crate) fn real_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = parse_compute_queue(std::env::var("LARP_COMPUTE_QUEUE").ok().as_deref());
+        // (A submission that is waited for runs on the graphics queue,
+        // whichever queue the title gave it to: `crate::host::late`.)
+        let on = asked && !one() && crate::host::late();
+        if asked && !on {
+            tracing::warn!("host queues: LARP_COMPUTE_QUEUE=compute is not taken with LARP_ONE_QUEUE=1 or with submissions that are waited for");
+        }
+        if on {
+            tracing::info!(
+                "host queues: the compute queue is a compute queue (LARP_COMPUTE_QUEUE=compute); the title's compute \
+                 lists are recorded into compute lists"
+            );
+        }
+        on
+    })
+}
+
+/// The type of host queue [`COMPUTE`]. A second direct queue (the default)
+/// takes the host lists as they are made (all direct) and every resource
+/// state the layer moves textures to. A compute queue ([`real_compute`])
+/// has the compute queues' host lists and their preludes made of that
+/// type, and no move to or from a state of the graphics stages (targets,
+/// depth, pixel-shader reads) on them. The waits between the queues are
+/// fence waits, which a compute queue takes as they are.
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if real_compute() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
+
+/// The kind of host list (`crate::allocators`) a title list of `kind`
+/// (`D3D12_COMMAND_LIST_TYPE`) is recorded into: a compute list for the
+/// title's compute lists where their host queue is a compute queue, a
+/// direct list otherwise.
+pub(crate) fn list_kind(kind: u32) -> usize {
+    if for_kind(kind) == COMPUTE { kind_of(COMPUTE) } else { crate::allocators::DIRECT }
+}
+
+/// Whether `list` is a compute list, which only a compute queue's lists are
+/// ([`real_compute`]; not asked of the list otherwise).
+pub(crate) fn compute_list(list: &windows::Win32::Graphics::Direct3D12::ID3D12CommandList) -> bool {
+    // SAFETY: a plain query of a live list.
+    real_compute() && unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE
+}
+
+/// The kind of list (`crate::allocators`) host queue `queue` runs.
+pub(crate) fn kind_of(queue: usize) -> usize {
+    if queue == COMPUTE && real_compute() { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -457,7 +519,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_one_queue;
+    use super::{parse_compute_queue, parse_one_queue};
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {
@@ -466,5 +528,15 @@ mod tests {
         assert!(!parse_one_queue(None));
         assert!(!parse_one_queue(Some("0 ")));
         assert!(!parse_one_queue(Some("true")));
+    }
+
+    #[test]
+    fn compute_queue_switch_takes_only_the_word_compute() {
+        assert!(parse_compute_queue(Some("compute")));
+        assert!(parse_compute_queue(Some(" Compute \r\n")));
+        assert!(!parse_compute_queue(None));
+        assert!(!parse_compute_queue(Some("")));
+        assert!(!parse_compute_queue(Some("1")));
+        assert!(!parse_compute_queue(Some("direct")));
     }
 }
