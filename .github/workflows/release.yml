@@ -1,0 +1,137 @@
+name: Release
+
+# Builds larp.exe as CI does and publishes larptown-<tag>-win64.zip.
+# No game files and no FSR binaries go into the package: FSR is fetched by the
+# user with get-fsr.ps1.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release (v...). Made at the commit the run is started from when it does not exist.'
+        required: true
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build & publish Windows package
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      CARGO_TERM_COLOR: always
+      # Microsoft.Direct3D.D3D12: the version apps/larp/src/agility.rs asks for.
+      # To bump: take version and packageHash (SHA-512, base64) together from
+      # the package's registration entry on api.nuget.org.
+      AGILITY_VERSION: '1.620.2'
+      AGILITY_SHA512: '1oP/f1cmkGw/Q9KZ9s3UscrSL4MpzNJ7NJLQoUE9mQQQK41UNBm+w7NUXIa/SfalAOv0LZXJmaoJaeXWkwMnNQ=='
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Check the tag and set the build's name and neutral paths
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v[0-9A-Za-z][0-9A-Za-z._-]*$') { throw "not a release tag: $env:RELEASE_TAG" }
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+          # The paths rustc writes into the program (panic locations, line tables) name no machine.
+          $flags = "--remap-path-prefix=$env:GITHUB_WORKSPACE=larptown --remap-path-prefix=$cargoHome=cargo --remap-path-prefix=$rustupHome=rustup"
+          if ($flags -match '\s\S*\s\S*\s') { throw 'a path with a space cannot go into RUSTFLAGS' }
+          "RUSTFLAGS=$flags" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "LARP_BUILD=larptown-$env:RELEASE_TAG" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install the Rust toolchain rust-toolchain.toml names
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # dxc.exe for the replacement shaders: apps/larp/build.rs takes the
+      # newest one of the runner's Windows Kits, as in CI.
+      - name: Build release binary
+        run: cargo build --release -p larp
+
+      - name: Fetch the Agility SDK runtime (pinned, hash-checked)
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $nupkg = Join-Path $env:RUNNER_TEMP 'agility.zip'
+          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/$env:AGILITY_VERSION/microsoft.direct3d.d3d12.$env:AGILITY_VERSION.nupkg" -OutFile $nupkg
+          $sha = [System.Security.Cryptography.SHA512]::Create()
+          $stream = [System.IO.File]::OpenRead($nupkg)
+          try { $hash = [Convert]::ToBase64String($sha.ComputeHash($stream)) } finally { $stream.Dispose() }
+          if ($hash -cne $env:AGILITY_SHA512) { throw "Microsoft.Direct3D.D3D12 $env:AGILITY_VERSION has SHA-512 $hash, expected $env:AGILITY_SHA512" }
+          Expand-Archive -Path $nupkg -DestinationPath (Join-Path $env:RUNNER_TEMP 'agility')
+
+      - name: Assemble the package
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'package'
+          New-Item -ItemType Directory -Force -Path $stage, "$stage\D3D12" | Out-Null
+          Copy-Item target\release\larp.exe $stage
+          Copy-Item target\shader-replace "$stage\shader-replace" -Recurse
+          if (-not (Get-ChildItem "$stage\shader-replace" -Filter *.dxil)) { throw 'the build left no compiled replacement shaders' }
+          Get-ChildItem "$stage\shader-replace" -Recurse -Filter *.part | Remove-Item -Force
+
+          $agility = Join-Path $env:RUNNER_TEMP 'agility'
+          Copy-Item "$agility\build\native\bin\x64\D3D12Core.dll" "$stage\D3D12"
+          if (Test-Path "$agility\LICENSE.txt") {
+            Copy-Item "$agility\LICENSE.txt" "$stage\D3D12\LICENSE.txt"
+          } else {
+            "Microsoft Direct3D 12 Agility SDK $env:AGILITY_VERSION. Licence: https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/$env:AGILITY_VERSION/License" | Set-Content "$stage\D3D12\LICENSE.txt" -Encoding ascii
+          }
+
+          Copy-Item scripts\run-perf.ps1, scripts\release\run.bat, scripts\release\get-fsr.ps1, LICENSE $stage
+          $readme = (Get-Content scripts\release\README-release.txt -Raw).
+            Replace('@TAG@', $env:RELEASE_TAG).
+            Replace('@AGILITY@', $env:AGILITY_VERSION).
+            Replace('@SOURCE@', "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/tree/$env:RELEASE_TAG").
+            Replace('@COMMIT@', $env:GITHUB_SHA)
+          Set-Content "$stage\README-release.txt" -Value $readme -Encoding ascii -NoNewline
+
+          if (Test-Path "$stage\fsr") { throw 'FSR must not be in the package' }
+          $foreign = Get-ChildItem $stage -Recurse -File -Include amd_fidelityfx*, nvngx*, sl.*, libxess*
+          if ($foreign) { throw "third-party upscaler binaries in the package: $($foreign.Name -join ', ')" }
+
+      - name: Check that get-fsr.ps1 still fetches what it pins (not packaged)
+        run: |
+          $probe = Join-Path $env:RUNNER_TEMP 'fsr-probe'
+          & (Join-Path $env:RUNNER_TEMP 'package\get-fsr.ps1') -Destination $probe
+          if ($LASTEXITCODE) { throw 'get-fsr.ps1 failed' }
+          if ((Get-ChildItem $probe -Filter *.dll).Count -ne 3) { throw 'get-fsr.ps1 did not leave three files' }
+          Remove-Item $probe -Recurse -Force
+
+      - name: Zip and checksums
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'package'
+          $zip = "larptown-$env:RELEASE_TAG-win64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
+          $lines = @('{0}  {1}' -f (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant(), $zip)
+          $lines += Get-ChildItem $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.FullName.Substring($stage.Length + 1).Replace('\', '/')
+          }
+          $lines | Set-Content SHA256SUMS.txt -Encoding ascii
+          Get-Content SHA256SUMS.txt
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = "larptown-$env:RELEASE_TAG-win64.zip"
+          $notes = @"
+          larptown $env:RELEASE_TAG for Windows x64: ``larp.exe`` with the AMD RDNA 2 performance launcher. Tested on RDNA 2 only.
+
+          You need your own copy of the game; no game files are included. FSR is not included either: run ``get-fsr.ps1`` from the package to fetch it from AMD's SDK repository. See ``README-release.txt`` in the zip.
+
+          Licence: GPL-3.0-or-later. Source of this build: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/tree/$env:RELEASE_TAG
+          "@
+          gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:RELEASE_TAG $zip SHA256SUMS.txt --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $env:RELEASE_TAG $zip SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "larptown $env:RELEASE_TAG" --notes $notes
+          }
+          if ($LASTEXITCODE) { throw 'publishing the release failed' }

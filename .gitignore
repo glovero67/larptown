@@ -1,3 +1,4 @@
 /target
 **/*.rs.bk
-
+# The game folder a launch asked for (a local path).
+larptown.ini

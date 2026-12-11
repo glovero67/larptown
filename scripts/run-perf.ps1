@@ -1,15 +1,52 @@
 # Starts larp with the larptown performance settings for AMD RDNA 2.
-# Usage: .\scripts\run-perf.ps1 -Game '<game folder>\game_scarlett_master.exe' [-Larp '<folder>\larp.exe'] [-Scale 0.5] [-FsrPath '<fsr folder>']
+# Usage: .\run-perf.ps1 [-Game '<game folder>\game_scarlett_master.exe'] [-Larp '<folder>\larp.exe'] [-Scale 0.5] [-FsrPath '<fsr folder>']
+# larp.exe: the one beside this script (release package), else ..\target\release\larp.exe (source tree).
+# Without -Game the game folder is asked for once and kept in larptown.ini beside this script.
+# Without -FsrPath an fsr\ folder beside this script is used when it holds FSR's loader.
 # Every switch below is opt-in in the code; see docs/environment-variables.md for each one.
 param(
-    [Parameter(Mandatory)][string]$Game,
-    [string]$Larp = (Join-Path $PSScriptRoot '..\target\release\larp.exe'),
+    [string]$Game = '',
+    [string]$Larp = '',
     [string]$Scale = '0.5',
     [string]$FsrPath = '',
     [string]$Console = 'series-x'
 )
+if (-not $Larp) {
+    $Larp = Join-Path $PSScriptRoot 'larp.exe'
+    if (-not (Test-Path $Larp)) { $Larp = Join-Path $PSScriptRoot '..\target\release\larp.exe' }
+}
 if (-not (Test-Path $Larp)) { "larp.exe not found at $Larp (build with: cargo build --release -p larp)"; exit 1 }
+
+if (-not $Game) {
+    $exeName = 'game_scarlett_master.exe'
+    $ini = Join-Path $PSScriptRoot 'larptown.ini'
+    $folder = ''
+    if (Test-Path $ini) {
+        $line = Get-Content $ini -Encoding UTF8 | Where-Object { $_ -match '^\s*game\s*=' } | Select-Object -First 1
+        if ($line) { $folder = ($line -replace '^\s*game\s*=\s*', '').Trim().Trim('"') }
+    }
+    if (-not $folder -or -not (Test-Path (Join-Path $folder $exeName))) {
+        try {
+            Add-Type -AssemblyName System.Windows.Forms
+            $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+            $dialog.Description = "Select the folder that holds $exeName"
+            $dialog.ShowNewFolderButton = $false
+            $folder = if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $dialog.SelectedPath } else { '' }
+        } catch {
+            $folder = (Read-Host "Folder that holds $exeName").Trim().Trim('"')
+        }
+        if (-not $folder) { 'no game folder chosen'; exit 1 }
+        if (-not (Test-Path (Join-Path $folder $exeName))) { "$exeName not found in $folder"; exit 1 }
+        Set-Content -Path $ini -Value "game=$folder" -Encoding UTF8
+    }
+    $Game = Join-Path $folder $exeName
+}
 if (-not (Test-Path $Game)) { "game executable not found at $Game"; exit 1 }
+
+if (-not $FsrPath) {
+    $beside = Join-Path $PSScriptRoot 'fsr'
+    if (Test-Path (Join-Path $beside 'amd_fidelityfx_loader_dx12.dll')) { $FsrPath = $beside }
+}
 
 # Start clean: no LARP_* left over from an earlier launch in this shell.
 Get-ChildItem env: | Where-Object { $_.Name -like 'LARP_*' } | ForEach-Object { Remove-Item "env:$($_.Name)" }
@@ -42,3 +79,4 @@ if ($FsrPath) { $settings['LARP_FSR_PATH'] = $FsrPath }
 foreach ($k in $settings.Keys) { Set-Item "env:$k" $settings[$k]; "$k=$($settings[$k])" }
 
 & $Larp run $Game --execute --console $Console
+exit $LASTEXITCODE
