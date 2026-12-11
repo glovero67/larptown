@@ -1086,6 +1086,16 @@ pub(crate) fn lane_reads_report() {
     );
 }
 
+/// The frame meter's count of frames of play (`make::world_loaded`).
+pub(crate) fn note_gameplay_frames(frames: u64) {
+    make::note_gameplay_frames(frames);
+}
+
+/// A window of the frame meter that was not play (`make::world_loaded`).
+pub(crate) fn note_non_gameplay_window() {
+    make::note_non_gameplay_window();
+}
+
 /// The diagnostics report's line of [`LIVE_QUADS`].
 #[cfg(feature = "diagnostics")]
 pub(crate) fn live_quads_report() {
