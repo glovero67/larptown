@@ -47,6 +47,14 @@
 //!   generation's copies of the upscaler's inputs, a cast view's copy),
 //!   with no barrier of the layer's. A list cannot bracket such a read: it
 //!   does not know the layout a texture has at its start.
+//!   With `LARP_KEEP_SR_LAYOUT=1` ([`keep_sr_layout`]; opt-in, upstream PR
+//!   #5502) the three read layouts are the title's as they are, so that
+//!   the card keeps a texture in SHADER_RESOURCE compressed (DCC, HTILE),
+//!   and a copy that reads a title texture inside a title list is
+//!   bracketed to COPY_SOURCE and back ([`bracket_in_list`]) from the
+//!   layout the list's own entries state, the title states at an upscaler
+//!   dispatch, or, for want of either, the lists submitted so far left
+//!   (checked when the list is submitted, `HostList::layouts_submitted`).
 //! - Layout 31, the back buffer handed to the display (state 22), becomes
 //!   the common layout with any access: the layer reads the frame from it
 //!   there (`crate::host` `present`).
@@ -114,7 +122,7 @@ const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -217,11 +225,58 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
+/// `LARP_KEEP_SR_LAYOUT=1` (opt-in, default off; upstream PR #5502): a
+/// title texture's SHADER_RESOURCE, GENERIC_READ and DIRECT_GENERIC_READ
+/// layouts are the host's as the title states them ([`side`]), and the
+/// copies that read a title texture inside a title list bracket it
+/// ([`bracket_in_list`]). Read once.
+pub(crate) fn keep_sr_layout() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_KEEP_SR_LAYOUT").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        });
+        if on {
+            tracing::info!(
+                "title barriers: shader-resource layouts kept as the title states them (LARP_KEEP_SR_LAYOUT=1); \
+                 copies inside title lists bracket their sources"
+            );
+        }
+        on
+    })
+}
+
+/// Whether a texture in host layout `layout` is only read there (or in a
+/// common layout): what a list may take the layouts of the lists submitted
+/// so far for, where it has no entry of its own ([`Start::Guess`]).
+pub(crate) fn is_read_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_COMMON
+            | LAYOUT_GENERIC_READ
+            | LAYOUT_DEPTH_STENCIL_READ
+            | LAYOUT_SHADER_RESOURCE
+            | LAYOUT_COPY_SOURCE
+            | LAYOUT_RESOLVE_SOURCE
+            | LAYOUT_SHADING_RATE_SOURCE
+            | 18
+            | LAYOUT_DIRECT_GENERIC_READ
+            | 21
+            | 22
+    )
+}
+
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    side_for(layout, access, sync, depth_unordered, keep_sr_layout())
+}
+
+/// [`side`], with `keep` for [`keep_sr_layout`].
+fn side_for(layout: u32, access: u32, sync: u32, depth_unordered: bool, keep: bool) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
@@ -234,7 +289,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
         }
-        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
+        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ if !keep => {
             let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
@@ -294,7 +349,7 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
+pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
@@ -322,6 +377,102 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
         let [to, from] = around(&texture.texture, sub, layout, access);
         there.push(to);
         back.push(from);
+    }
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, there.len() as u64);
+    (there, back)
+}
+
+/// Where [`bracket_in_list`] takes the layout of a subresource no entry of
+/// the list's own has named yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// This host layout: the title states it where the copy stands (an
+    /// upscaler dispatch's resource state), or the copy is the title's own,
+    /// which the title has in a layout that holds it.
+    Known(u32),
+    /// Not known to the list: the layout the lists submitted so far left
+    /// where that is a read layout ([`is_read_layout`]), else this one. A
+    /// list submitted between the recording and this list's submission may
+    /// have left another: checked, counted and said when this list is
+    /// submitted (`HostList::layouts_submitted`).
+    Guess(u32),
+}
+
+/// With [`keep_sr_layout`], the texture barriers around a copy that reads
+/// title texture `texture` inside title list `list` where the list's
+/// recording stands: to a layout that holds `access`
+/// ([`ACCESS_COPY_SOURCE`]) and back, for each subresource whose layout
+/// there (`HostList::layouts_for_read_copy`) does not. None without the
+/// switch, where a shader-read layout holds the copy's read ([`side`]),
+/// nor for a texture of the layer's own, whose uses move it. The list
+/// notes the layout change as the layer's own, for the order between the
+/// host queues (`HostList::bracketed`).
+pub(crate) fn bracket_in_list(
+    list: &HostList,
+    texture: &std::sync::Arc<crate::resource::HostTexture>,
+    start: Start,
+    access: u32,
+) -> (Vec<Texture>, Vec<Texture>) {
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    if !keep_sr_layout() || texture.rest().is_some() {
+        return (there, back);
+    }
+    for (sub, layout) in list.layouts_for_read_copy(texture, start, access) {
+        if holds(layout, access) {
+            continue;
+        }
+        let [to, from] = around(&texture.texture, sub, layout, access);
+        there.push(to);
+        back.push(from);
+    }
+    if !there.is_empty() {
+        list.bracketed(texture);
+    }
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, there.len() as u64);
+    (there, back)
+}
+
+/// [`bracket_in_list`] of title texture `resource`'s host copy: none
+/// without the switch (no look for the copy either) or the copy.
+pub(crate) fn bracket_read_copy(list: &HostList, resource: crate::object::This, start: Start, access: u32) -> (Vec<Texture>, Vec<Texture>) {
+    if !keep_sr_layout() {
+        return (Vec::new(), Vec::new());
+    }
+    match crate::resource::host_side(resource) {
+        Some((copy, _)) => bracket_in_list(list, &copy, start, access),
+        None => (Vec::new(), Vec::new()),
+    }
+}
+
+/// [`bracket_in_list`] for a copy command of the title's own that reads
+/// title texture `resource`: the title has the texture in a layout it
+/// copies from, so only a subresource an entry of the list's own left in
+/// SHADER_RESOURCE, which held the read before [`keep_sr_layout`], is
+/// taken to the copy source layout and back.
+pub(crate) fn bracket_title_copy(list: &HostList, resource: crate::object::This) -> (Vec<Texture>, Vec<Texture>) {
+    if !keep_sr_layout() {
+        return (Vec::new(), Vec::new());
+    }
+    let Some((copy, _)) = crate::resource::host_side(resource) else {
+        return (Vec::new(), Vec::new());
+    };
+    if copy.rest().is_some() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    for (sub, layout) in list.layouts_for_read_copy(&copy, Start::Known(LAYOUT_COPY_SOURCE), ACCESS_COPY_SOURCE) {
+        if layout == LAYOUT_SHADER_RESOURCE {
+            let [to, from] = around(&copy.texture, sub, layout, ACCESS_COPY_SOURCE);
+            there.push(to);
+            back.push(from);
+        }
+    }
+    if !there.is_empty() {
+        list.bracketed(&copy);
     }
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
@@ -365,6 +516,9 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
         0x4 => LAYOUT_RENDER_TARGET,
         0x8 if !depth => LAYOUT_UNORDERED_ACCESS,
         0x10 => LAYOUT_DEPTH_STENCIL_WRITE,
+        // (With the switch a shader's read may stand in SHADER_RESOURCE,
+        // which does not hold the copy's.)
+        0x40 | 0x80 | 0xc0 if keep_sr_layout() => LAYOUT_SHADER_RESOURCE,
         _ => return None,
     };
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
@@ -1194,7 +1348,9 @@ fn layout_holds(layout: u32) -> u32 {
         3 => 0x8,
         4 => 0x10 | 0x20,
         5 => 0x20,
-        // (GENERIC_READ on the host, [`side`].)
+        // (GENERIC_READ on the host, [`side`]; itself with
+        // [`keep_sr_layout`].)
+        6 if keep_sr_layout() => SHADER,
         6 => SHADER | 0x800,
         7 => 0x800,
         8 => 0x400,
@@ -1633,29 +1789,147 @@ mod tests {
             (LAYOUT_RENDER_TARGET, ACCESS_COMMON, false),
         ];
         for (layout, access, depth_unordered) in cases {
-            let (_, actual_access, sync) = side(layout, access, SYNC_NONE, depth_unordered);
+            let (_, actual_access, sync) = side_for(layout, access, SYNC_NONE, depth_unordered, false);
             assert_ne!(actual_access, ACCESS_NO_ACCESS);
             assert_eq!(sync, SYNC_ALL);
         }
 
         assert_eq!(
-            side(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            side_for(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false, false),
             (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE),
         );
         assert_eq!(
-            side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            side_for(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false, false),
             (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
         );
     }
 
     #[test]
     fn sync_all_is_never_combined_with_other_scopes() {
-        let (_, _, sync) = side(
+        let (_, _, sync) = side_for(
             LAYOUT_SHADER_RESOURCE,
             ACCESS_SHADER_RESOURCE,
             SYNC_ALL | SYNC_COPY,
             false,
+            false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn read_layouts_are_widened_without_the_switch_and_kept_with_it() {
+        const SYNC_PIXEL_SHADING: u32 = 0x10;
+        // Off (the default): SHADER_RESOURCE is GENERIC_READ on the host,
+        // and a shader's read is a copy's too.
+        assert_eq!(
+            side_for(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_PIXEL_SHADING | SYNC_COPY),
+        );
+        // On: the title's layout, access and sync as they are.
+        for layout in [LAYOUT_SHADER_RESOURCE, LAYOUT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ] {
+            assert_eq!(
+                side_for(layout, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false, true),
+                (layout, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING),
+            );
+        }
+        assert_eq!(
+            side_for(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false, true),
+            (LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE),
+        );
+        // The other translations are the same either way.
+        for keep in [false, true] {
+            assert_eq!(
+                side_for(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, keep),
+                (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING | SYNC_COPY),
+            );
+            assert_eq!(side_for(LAYOUT_DISPLAYED, ACCESS_COMMON, SYNC_ALL, false, keep), (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL));
+            // (A malformed scope is widened either way.)
+            assert_eq!(side_for(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_NONE, false, keep).2, SYNC_ALL);
+        }
+    }
+
+    #[test]
+    fn shader_resource_does_not_hold_a_copy() {
+        assert!(!holds(LAYOUT_SHADER_RESOURCE, ACCESS_COPY_SOURCE));
+        assert!(holds(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE));
+        for layout in [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ, LAYOUT_COPY_SOURCE] {
+            assert!(holds(layout, ACCESS_COPY_SOURCE));
+            assert!(is_read_layout(layout));
+        }
+        for layout in [LAYOUT_SHADER_RESOURCE, LAYOUT_DEPTH_STENCIL_READ, 21, 22] {
+            assert!(is_read_layout(layout));
+        }
+        for layout in [
+            LAYOUT_UNDEFINED,
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_DEPTH_STENCIL_WRITE,
+            LAYOUT_COPY_DEST,
+            LAYOUT_RESOLVE_DEST,
+            20,
+            23,
+        ] {
+            assert!(!is_read_layout(layout));
+        }
+    }
+
+    /// The bracket's two barriers, SHADER_RESOURCE to COPY_SOURCE and back,
+    /// recorded into a list of the software adapter's: the list closes.
+    #[test]
+    fn warp_accepts_shader_resource_copy_bracket_round_trip() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+
+        // SAFETY: a device and a list of the software adapter's.
+        let setup = unsafe {
+            (|| -> windows::core::Result<(ID3D12Device10, ID3D12CommandAllocator, ID3D12GraphicsCommandList7)> {
+                let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?.EnumWarpAdapter()?;
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+                let device = device.expect("device").cast::<ID3D12Device10>()?;
+                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
+                Ok((device, alloc, list))
+            })()
+        };
+        let (device, _alloc, list7) = match setup {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("no software adapter with enhanced barriers ({e}): skipped");
+                return;
+            }
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: a texture of the live device's, made in SHADER_RESOURCE.
+        unsafe {
+            device
+                .CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, None, None, None, &mut tex)
+                .expect("a texture in the shader-resource layout");
+        }
+        let tex = tex.expect("texture");
+        let [to, back] = around(&tex, WHOLE, LAYOUT_SHADER_RESOURCE, ACCESS_COPY_SOURCE);
+        assert_eq!(to.layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE]);
+        assert_eq!(to.access, [ACCESS_COMMON, ACCESS_COPY_SOURCE]);
+        assert_eq!(to.sync, [SYNC_ALL, SYNC_COPY]);
+        assert_eq!(back.layout, [LAYOUT_COPY_SOURCE, LAYOUT_SHADER_RESOURCE]);
+        record(&list7, &[], &[to]);
+        record(&list7, &[], &[back]);
+        // SAFETY: an open list.
+        unsafe { list7.Close().expect("a list with the bracket closes") };
     }
 }
