@@ -997,6 +997,72 @@ impl Module {
         })
     }
 
+    /// `LARP_HOIST_PROGRAMS`: moves into the entry block every read of the host's own tables
+    /// ([`Self::fixed_read`], not `every`) and the integer arithmetic over values the entry
+    /// computes that such a read's offset takes (with `handles`, also the heap handles made
+    /// from such values), wherever the program does them. A table read is in bounds where it
+    /// stands (its offset clamped) and nothing writes the tables, so doing it on every path
+    /// changes no result; the merge after it ([`REUSE`], [`FIXED`]) then leaves one read for
+    /// each place, where each branch read it again. Returns whether anything moved.
+    pub(crate) fn hoist_to_entry(&mut self, handles: bool) -> bool {
+        if self.blocks.len() < 2 {
+            return false;
+        }
+        let ff = self.fixed_funcs();
+        let names: Vec<&str> = self.funcs.iter().map(|f| f.name.as_str()).collect();
+        let movable_call = |name: &str| {
+            matches!(name, "dx.op.binary.i32" | "dx.op.cbufferLoadLegacy.i32" | "dx.op.cbufferLoadLegacy.f32")
+                || (handles
+                    && matches!(name, "dx.op.createHandleFromHeap" | "dx.op.annotateHandle" | "dx.op.createHandleFromBinding"))
+        };
+        let mut avail = vec![false; self.insts.len()];
+        for &i in &self.blocks[0].body {
+            avail[i as usize] = true;
+        }
+        let ready = |avail: &[bool], v: V| match v {
+            V::Inst(i) => avail[i as usize],
+            _ => true,
+        };
+        let tree = self.dominator_tree();
+        let mut moved_any = false;
+        loop {
+            let mut moved = false;
+            for &b in tree.order.iter().filter(|&&b| b != 0) {
+                let body = std::mem::take(&mut self.blocks[b].body);
+                let mut kept = Vec::with_capacity(body.len());
+                for i in body {
+                    let inst = &self.insts[i as usize];
+                    let int = matches!(self.types[inst.ty.0 as usize], TypeDef::Int(_));
+                    let ok = match &inst.op {
+                        Op::Bin(op, x, y) => {
+                            int && !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem) && ready(&avail, *x) && ready(&avail, *y)
+                        }
+                        Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::Bitcast, x) => ready(&avail, *x),
+                        Op::Extract(x, _) => ready(&avail, *x),
+                        Op::Call(f, args) => {
+                            (movable_call(names[*f as usize]) || self.fixed_read(i, false, &ff))
+                                && args.iter().all(|&a| ready(&avail, a))
+                        }
+                        _ => false,
+                    };
+                    if ok {
+                        self.blocks[0].body.push(i);
+                        avail[i as usize] = true;
+                        moved = true;
+                    } else {
+                        kept.push(i);
+                    }
+                }
+                self.blocks[b].body = kept;
+            }
+            moved_any |= moved;
+            if !moved {
+                break;
+            }
+        }
+        moved_any
+    }
+
     fn fixed_funcs(&self) -> FixedFuncs {
         let mut buf_load = Vec::with_capacity(self.funcs.len());
         let mut annotate = None;
