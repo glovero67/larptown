@@ -847,6 +847,20 @@ pub(crate) fn record_check_draws(
         return false;
     };
     let Some(c) = draw_check() else { return false };
+    record_check_at(c, &list.list, src, count, (kind, stride, max), bytes, entry)
+}
+
+/// [`record_check_draws`] into `l` with the check `c`; `bytes`, the
+/// records' (validated).
+fn record_check_at(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, max): (u32, u32, u32),
+    bytes: u64,
+    entry: u64,
+) -> bool {
     let Some((src_gpu, args_offset, count_gpu, has_count, count_offset)) = gpu_places(src, bytes, count) else {
         return false;
     };
@@ -857,7 +871,6 @@ pub(crate) fn record_check_draws(
     // SAFETY: an open list; our root signature and pipeline; the record's
     // and count's buffers and the ring, live. Only the entry is written.
     unsafe {
-        let l = &list.list;
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
@@ -1179,6 +1192,98 @@ mod clamp_shader_tests {
             assert_eq!(*budget_p.add(11), 0xb3ba, "the program's tag");
             assert_eq!(*budget_p.add(5), 2);
         }
+    }
+
+    /// Records `record` into a list of `device`'s, runs it and waits.
+    fn run_on(device: &ID3D12Device, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+        // SAFETY: plain D3D12 command queue/list execution and fence sync.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("CreateCommandList");
+            record(&list);
+            list.Close().expect("Close");
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let event = CreateEventW(None, false, false, None).expect("CreateEventW");
+            queue.Signal(&fence, 1).expect("Signal");
+            fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
+            WaitForSingleObject(event, INFINITE);
+            let _ = CloseHandle(event);
+        }
+    }
+
+    /// A mapped buffer of `bytes` the card may write, filled with `fill`.
+    fn mapped(device: &ID3D12Device, bytes: u64, fill: u8) -> (ID3D12Resource, *mut u32) {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buf: Option<ID3D12Resource> = None;
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: plain creation and mapping of a CPU-accessible UAV buffer.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf)
+                .expect("CreateCommittedResource");
+            let b = buf.unwrap();
+            b.Map(0, None, Some(&mut ptr)).expect("Map");
+            std::ptr::write_bytes(ptr.cast::<u8>(), fill, bytes as usize);
+            (b, ptr.cast::<u32>())
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn record_check_reads_draw_records_on_hardware() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device");
+        let check = super::make_from(&device, CHECK_SOURCE, None).expect("compile the check");
+        // Four draw records: a plain one, all ones, no instances, many
+        // instances; a count of three leaves the last one out.
+        let (src, src_p) = mapped(&device, 256, 0);
+        let (count, count_p) = mapped(&device, 256, 0);
+        let (ring, ring_p) = mapped(&device, 256, 0);
+        let records: [[u32; 4]; 4] = [[6, 10, 0, 0], [u32::MAX, u32::MAX, 0, 0], [100, 0, 0, 0], [3, 1 << 20, 0, 0]];
+        // SAFETY: within the mapped buffers.
+        unsafe {
+            for (i, r) in records.iter().enumerate() {
+                for (k, w) in r.iter().enumerate() {
+                    *src_p.add(i * 4 + k) = *w;
+                }
+            }
+            *count_p = 3;
+        }
+        // SAFETY: a live buffer.
+        let entry = unsafe { ring.GetGPUVirtualAddress() };
+        run_on(&device, |l| {
+            assert!(super::record_check_at(&check, l, (&src, 0), Some((&count, 0)), (0, 16, 4), 64, entry));
+            assert!(super::record_check_at(&check, l, (&src, 0), None, (0, 16, 4), 64, entry + 32));
+        });
+        // SAFETY: the list has run.
+        let words = |at: usize| unsafe { std::array::from_fn::<u32, 8, _>(|k| *ring_p.add(at + k)) };
+        // vertices, instances, product, count, max, read, all-ones, drawing
+        assert_eq!(words(0), [u32::MAX, u32::MAX, u32::MAX, 3, 4, 3, 1, 2]);
+        assert_eq!(words(8), [u32::MAX, u32::MAX, u32::MAX, u32::MAX, 4, 4, 1, 3]);
     }
 
     #[test]
