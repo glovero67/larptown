@@ -4480,9 +4480,39 @@ pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_is_amd`] as given, whatever [`set_host_amd`] said.
+    pub(crate) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`umin_skip`] as given, whatever the environment says.
+    pub(crate) static TEST_UMIN_SKIP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether [`set_host_amd`] said the host GPU is AMD.
 pub(super) fn host_is_amd() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return amd;
+    }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a buffer access through a view from the descriptor heap may leave out its offset
+/// clamp on native Windows AMD (upstream #5509, [`super::skip_heap_umin_clamp_enabled`]):
+/// `LARP_UMIN_SKIP=1` (or `on`); off by default. Read by every translation, so it is one of
+/// [`crate::SWITCHES`] (the shader cache keeps the two kinds apart).
+pub fn umin_skip() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_UMIN_SKIP.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_UMIN_SKIP").is_ok_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on")
+        })
+    })
 }
 
 /// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD

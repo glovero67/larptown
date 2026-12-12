@@ -149,4 +149,5 @@ pub const SWITCHES: &[&str] = &[
     "LARP_RAW_LOAD_COALESCE",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_UMIN_SKIP",
 ];

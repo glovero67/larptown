@@ -88,6 +88,10 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // And whether views from the descriptor heap leave out their offset
+        // clamp (`skip_heap_umin_clamp_enabled`: native Windows AMD with
+        // `LARP_UMIN_SKIP=1`; the switch's own value is hashed below too).
+        hash.update(&[u8::from(larp_shader::emit::skip_heap_umin_clamp_enabled())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

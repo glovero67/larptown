@@ -1913,6 +1913,104 @@ mod gpu {
         }
     }
 
+    /// Whether `host`'s device is an AMD card's.
+    fn is_amd(host: &Host) -> bool {
+        // SAFETY: plain DXGI calls on a live device.
+        unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1())
+                .is_ok_and(|d| d.VendorId == 0x1002)
+        }
+    }
+
+    /// Upstream #5509's review: an access through a heap view whose byte range reaches past
+    /// the end of the resource, with the offset clamp (`Shader::op`, on the host GPU and WARP)
+    /// and without it (native Windows AMD, `LARP_UMIN_SKIP=1`: on an AMD card only). Root
+    /// constant 0 is the offset, 1 a marker. Every offset past the 256-byte view, near 2^31
+    /// and near 2^32 among them (where the dwords of a 16-byte access would wrap onto bytes
+    /// 0..12), must read zero, and a store or an atomic there must change no byte of the
+    /// view; the last case is in bounds and must see the marker.
+    #[test]
+    fn heap_view_accesses_past_the_end_stay_bounded_with_and_without_the_offset_clamp() {
+        use super::super::shader::recording;
+        const MARK: u32 = 0x5EED_0001;
+        // v_or_b32 v<dst>, v<a>, v<b> (VOP2 0x1C).
+        let or = |dst: u8, a: u8, b: u8| 0x1C << 25 | (dst as u32) << 17 | (b as u32) << 9 | vgpr(a) as u32;
+        let or_v4_to_v7 = [or(0, 4, 5), or(0, 0, 6), or(0, 0, 7)];
+        // `op vdata, v1, s[8:11], 0 offen [glc]`.
+        let offen = |op: u8, vdata: u8, glc: bool| {
+            let [w0, w1] = mubuf(op, vdata, 1, 8, false, 0);
+            [w0 | 1 << 12 | (glc as u32) << 14, w1]
+        };
+        // Loads: the marker at byte 4, then buffer_load_dwordx4 v[4:7] at v1; v0 = their or.
+        let mut loads = buffer_store_dword(2, 8, 4).to_vec();
+        loads.extend(offen(0x0E, 4, false));
+        loads.extend(or_v4_to_v7);
+        // Stores: v[2:5] = marker, 0, 0, marker; buffer_store_dwordx4 v[2:5] at v1, then
+        // buffer_load_dwordx4 v[4:7] at byte 0; v0 = their or.
+        let mut stores = vec![vop1(0x001, 3, 128), vop1(0x001, 4, 128), vop1(0x001, 5, vgpr(2))];
+        stores.extend(offen(0x1E, 2, false));
+        stores.extend(mubuf(0x0E, 4, 0, 8, false, 0));
+        stores.extend(or_v4_to_v7);
+        // Atomics: buffer_atomic_add v2 at v1 (glc: v2 = the old value), then
+        // buffer_load_dwordx4 v[4:7] at byte 0; v0 = their or with v2.
+        let mut atomics = offen(0x32, 2, true).to_vec();
+        atomics.extend(mubuf(0x0E, 4, 0, 8, false, 0));
+        atomics.extend(or_v4_to_v7);
+        atomics.push(or(0, 0, 2));
+        let past = [
+            256, 260, 0x1000, 0x7fff_ffc0, 0x7fff_fffc, 0x8000_0000, 0xffff_0000, 0xffff_fff0, 0xffff_fff4,
+            0xffff_fff8, 0xffff_fffc,
+        ];
+        let mut wrong = Vec::new();
+        for (what, body, inside) in [("load", &loads, 4u32), ("store", &stores, 8), ("atomic", &atomics, 4)] {
+            for skip in [false, true] {
+                let amd = lower::TEST_HOST_AMD.replace(Some(true));
+                let wine = super::super::TEST_ON_WINE.replace(Some(false));
+                let switch = lower::TEST_UMIN_SKIP.replace(Some(skip));
+                let (shader, ops) = recording(|| build_cs(body, false));
+                lower::TEST_UMIN_SKIP.set(switch);
+                super::super::TEST_ON_WINE.set(wine);
+                lower::TEST_HOST_AMD.set(amd);
+                // (an access's offset clamp is recorded right after the access, `Shader::op_inner`)
+                let clamps = ops
+                    .windows(2)
+                    .filter(|w| w[1] == "binary.i32" && ["rawBuffer", "buffer", "atomic"].iter().any(|p| w[0].starts_with(p)))
+                    .count();
+                assert_eq!(clamps == 0, skip, "{what}, skip {skip}: offset clamps {clamps} ({ops:?})");
+                let cases: Vec<[u32; 4]> = past.iter().chain([&inside]).map(|&off| [off, MARK, 0, 0]).collect();
+                let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                for (backend, warp) in [("hardware", false), ("warp", true)] {
+                    let host = match device(warp) {
+                        Ok(host) => host,
+                        Err(e) => {
+                            eprintln!("no SM 6.6 {backend} device ({e}); skipped");
+                            continue;
+                        }
+                    };
+                    // Without the clamp only on an AMD card, the one host that leaves it out (WARP
+                    // removes its device for a 16-byte store whose last dwords pass 2^32).
+                    if skip && (warp || !is_amd(&host)) {
+                        eprintln!("{backend}: not an AMD card; the program without the clamp is not run here");
+                        continue;
+                    }
+                    let got = run(&host, &shader, &cases, None).unwrap_or_else(|e| panic!("{backend}, {what}, skip {skip}: {e}"));
+                    for (case, got) in cases.iter().zip(got) {
+                        let want = if case[0] == inside { MARK } else { 0 };
+                        if got != want {
+                            wrong.push(format!(
+                                "{backend}, {what}, skip {skip}: offset {:#010x} gave {got:#010x}, want {want:#010x}",
+                                case[0]
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn scoped_reachability_witness() {
         let plain: Vec<u32> = Vec::new();

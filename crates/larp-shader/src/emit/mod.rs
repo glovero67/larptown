@@ -180,6 +180,10 @@ pub fn loop_report() -> bool {
 /// Whether this process runs under Wine (ntdll exports `wine_get_version`), as `larp-gpu`'s
 /// `host::on_wine` tells: the default of the translator switches measured on Windows only.
 fn on_wine() -> bool {
+    #[cfg(test)]
+    if let Some(wine) = TEST_ON_WINE.get() {
+        return wine;
+    }
     static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINE.get_or_init(|| {
         #[cfg(windows)]
@@ -196,6 +200,30 @@ fn on_wine() -> bool {
             false
         }
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`on_wine`] as given, whatever the process runs under.
+    pub(crate) static TEST_ON_WINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a buffer access through a view from the descriptor heap
+/// (`annotateHandle(createHandleFromHeap(..))`) leaves out its offset clamp (`Shader::op`,
+/// upstream #5509): on native Windows AMD with `LARP_UMIN_SKIP=1` ([`lower::umin_skip`]).
+/// There such a view is a hardware buffer descriptor whose record count bounds every load,
+/// store and atomic (past its end a load reads zero and a store or atomic is dropped), so
+/// the clamp the base project added for NVIDIA under vkd3d-proton adds nothing. Root views
+/// (`createHandleFromBinding`) have no record count and keep the clamp on every host, and so
+/// does AMD under Wine. The heap index's own clamp to the null slot (`heap_handle`) stays.
+/// Part of the shader cache's and the pipeline manifest's identity.
+pub fn skip_heap_umin_clamp_enabled() -> bool {
+    skip_heap_umin_clamp_for(lower::umin_skip(), lower::host_is_amd(), on_wine())
+}
+
+/// [`skip_heap_umin_clamp_enabled`] for the switch, the host's vendor and Wine as given.
+pub(crate) fn skip_heap_umin_clamp_for(switch: bool, is_amd: bool, on_wine: bool) -> bool {
+    switch && is_amd && !on_wine
 }
 
 /// A translator switch that is on by default on Windows and off under Wine (vkd3d-proton):
