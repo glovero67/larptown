@@ -878,6 +878,22 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 }
 
 #[cfg(test)]
+mod finished_through_tests {
+    use super::finished_through;
+
+    #[test]
+    fn a_waited_for_submission_does_not_pass_a_flight_still_in_the_line() {
+        // Nothing sent ahead is in the line: all up to it finished.
+        assert_eq!(finished_through(40, None), 40);
+        // A compute flight sent ahead as 37 has not landed: 36 at most.
+        assert_eq!(finished_through(40, Some(37)), 36);
+        // (A flight after it cannot be in the line; the rule still holds.)
+        assert_eq!(finished_through(40, Some(45)), 40);
+        assert_eq!(finished_through(1, Some(1)), 0);
+    }
+}
+
+#[cfg(test)]
 mod oversized_generation_tests {
     use super::{downscaled, oversized_generation_warning};
 
@@ -5486,6 +5502,23 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
+/// The last submission finished once waited-for submission `number`'s lists
+/// have run: `number`, but for a flight sent ahead before it still in the
+/// line (the other queue's, not waited for), up to the one before that.
+fn settled_through(number: u64) -> u64 {
+    let unlanded = line().line.iter().filter_map(|l| match l {
+        Late::Run(flight) => Some(flight.number),
+        _ => None,
+    }).min();
+    finished_through(number, unlanded)
+}
+
+/// [`settled_through`]'s rule: `number`, or the submission before the first
+/// flight not landed if that came before it.
+fn finished_through(number: u64, unlanded: Option<u64>) -> u64 {
+    unlanded.map_or(number, |first| number.min(first.saturating_sub(1)))
+}
+
 fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
     line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
 }
@@ -10271,7 +10304,9 @@ impl Host {
             }
         }
         if last > 0 {
-            FINISHED.store(last, Ordering::SeqCst);
+            // (Never back: a waited-for submission after these may have
+            // set it further, [`settled_through`].)
+            FINISHED.fetch_max(last, Ordering::SeqCst);
             presents_landed(last);
         }
         self.log_messages();
@@ -11886,7 +11921,12 @@ impl Host {
         }
         let _ = &firsts;
         crate::cardzones::layers_unread();
-        FINISHED.store(this_submission, Ordering::SeqCst);
+        // Its lists ran, and every submission before it on their queue; a
+        // flight sent ahead on the other queue before it (one this
+        // submission waited for only where it touched what it reads) may
+        // still run: what was retired for it waits for its landing.
+        let finished = settled_through(this_submission);
+        FINISHED.fetch_max(finished, Ordering::SeqCst);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -11975,7 +12015,7 @@ impl Host {
         // need wait for them), and still before the caller hears that the
         // submission is done.
         drop(submitted);
-        bury(this_submission);
+        bury(finished);
         working(was_working);
         None
     }
@@ -18505,7 +18545,11 @@ impl Host {
                 if crate::slowframe::timed(crate::slowframe::Made::Map, 0, || buffer.Map(0, None, Some(&mut data))).is_ok()
                     && !data.is_null()
                 {
-                    std::ptr::write_bytes(data.cast::<u8>(), 0, size.max(1) as usize);
+                    // Every byte a view can reach (D3D12 holds views within
+                    // the buffer's width).
+                    crate::slowframe::timed(crate::slowframe::Made::Zero, size, || {
+                        std::ptr::write_bytes(data.cast::<u8>(), 0, size.max(1) as usize)
+                    });
                     note_buffer("shared", &buffer, size);
                     return Some((buffer, data.cast()));
                 }
@@ -18586,8 +18630,9 @@ impl Host {
     ///
     /// `LARP_MAPPED_PLACED=1` (off by default), with `GPU_UPLOAD`: a piece of
     /// a heap of ours (`crate::heaps`, made ahead with `LARP_HEAP_KEEP=1`)
-    /// where it fits one, zeroed by the CPU through its mapping, so zeroed
-    /// as a committed one is; its piece is given back once no submission
+    /// where it fits one, zeroed by the CPU through its mapping for the host
+    /// copies of title memory (`Pool::Copies`), so zeroed as a committed one
+    /// is (the other takers write their own); its piece is given back once no submission
     /// running at its release may use it. A committed one is a kernel
     /// allocation in the card's memory: the buffer objects and windows the
     /// title made came 200 to 320 in a frame at about 0.4 ms each, on the
@@ -18668,7 +18713,17 @@ impl Host {
                 if crate::slowframe::timed(crate::slowframe::Made::Map, 0, || buffer.Map(0, None, Some(&mut data))).is_ok()
                     && !data.is_null()
                 {
-                    std::ptr::write_bytes(data.cast::<u8>(), 0, size.max(1) as usize);
+                    // Zeroed as a committed one is where a taker reads what
+                    // it did not write: the host copies of title memory
+                    // (`crate::shadow`'s windows and objects). The others
+                    // (staging arenas, the fed heap's announcements, the
+                    // directory of title memory by address) write or zero
+                    // their own, and these bytes go over the bus.
+                    if pool == Pool::Copies {
+                        crate::slowframe::timed(crate::slowframe::Made::Zero, size, || {
+                            std::ptr::write_bytes(data.cast::<u8>(), 0, size.max(1) as usize)
+                        });
+                    }
                     note_buffer("mapped in the card's memory", &buffer, size);
                     return Some((buffer, data.cast()));
                 }

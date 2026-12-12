@@ -1943,9 +1943,6 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
-    if let Some(hosted) = &hosted {
-        crate::texevents::make_ahead(hosted);
-    }
     let texture = l.texture;
     let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
         &[]
@@ -1983,6 +1980,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let mut ops = Vec::new();
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
+            // (Only a texture the handle shows.)
+            crate::texevents::make_ahead(hosted);
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             let layout = shape.layout();

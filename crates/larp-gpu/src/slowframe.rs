@@ -249,11 +249,14 @@ pub(crate) enum Made {
     /// Waits of a take for a heap of ours another thread was making
     /// (`crate::heaps`, `LARP_HEAP_KEEP`), instead of making one more.
     HeapWait,
+    /// A placed buffer zeroed by the CPU through its mapping, as a committed
+    /// one is made (`Host::shared_buffer`, `Host::card_mapped_buffer_as`).
+    Zero,
 }
 
-const MADES: usize = 10;
+const MADES: usize = 11;
 const MADE_KEYS: [&str; MADES] =
-    ["heap", "pcheap", "commit", "placed", "map", "tex", "texsub", "texreuse", "texdrain", "heapwait"];
+    ["heap", "pcheap", "commit", "placed", "map", "tex", "texsub", "texreuse", "texdrain", "heapwait", "zero"];
 
 /// Per [`Made`] since the last frame: calls, nanoseconds, bytes.
 static MADE_SUM: [[AtomicU64; 3]; MADES] = [const { [const { AtomicU64::new(0) }; 3] }; MADES];
@@ -767,7 +770,7 @@ mod tests {
         assert!(said.contains(" mk_texsub_n=700 mk_texsub_ms=21.0 mk_texsub_mb=0 "), "{said}");
         assert!(said.contains(" mk_texreuse_n=1800 mk_texreuse_ms=0.9 mk_texreuse_mb=90 "), "{said}");
         assert!(said.contains(" mk_texdrain_n=0 mk_texdrain_ms=0.0 mk_texdrain_mb=0 mk_heapwait_n=0 "), "{said}");
-        assert!(said.contains(" mk_heapwait_mb=0 mk_max="), "{said}");
+        assert!(said.contains(" mk_heapwait_mb=0 mk_zero_n=0 mk_zero_ms=0.0 mk_zero_mb=0 mk_max="), "{said}");
         // The longest creation's key and the file and line it was asked at.
         assert!(said.contains(" mk_max=40.0 mk_max_at=pcheap@slowframe.rs:"), "{said}");
         assert!(said.ends_with(

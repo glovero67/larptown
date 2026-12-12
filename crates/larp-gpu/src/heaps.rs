@@ -256,7 +256,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             waits += 1;
             let at = crate::slowframe::on().then(Instant::now);
             let waited = MADE
-                .wait_timeout_while(pools, HEAP_WAIT, |_| MAKING[kind as usize].load(Ordering::Relaxed) > 0)
+                .wait_timeout_while(pools, HEAP_WAIT, |p| {
+                    MAKING[kind as usize].load(Ordering::Relaxed) > 0 && !fits(&p[kind as usize], len)
+                })
                 .unwrap_or_else(|e| e.into_inner());
             drop(waited);
             if let Some(at) = at {
@@ -433,14 +435,15 @@ fn install(kind: Kind, made: Heap) -> usize {
 }
 
 /// `LARP_HEAP_KEEP=1`: heaps of the PC's memory (upload, read-back, shared)
-/// are made ahead by a thread of their own, their pages touched there, and
-/// kept once empty ([`start_keeper`]). Off by default.
+/// and of the card's memory the CPU maps (`LARP_MAPPED_PLACED`'s) are made
+/// ahead by a thread of their own, their pages touched there, and kept once
+/// empty ([`start_keeper`]). Off by default.
 fn keep() -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| std::env::var("LARP_HEAP_KEEP").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// How long an empty heap of the PC's memory is kept with `LARP_HEAP_KEEP`
+/// How long an empty heap of a kept kind is kept with `LARP_HEAP_KEEP`
 /// before it goes, when another empty one stays.
 const KEPT_EMPTY: Duration = Duration::from_secs(60);
 
@@ -538,10 +541,15 @@ fn wake_keeper() {
 
 /// A take of `kind` found no room and makes a heap itself: the keeper keeps
 /// one more empty heap of the kind from now on (said when that changes), and
-/// looks now.
+/// looks now. Not of the card's memory the CPU maps: its spare is the card's
+/// memory, near its budget at 4K, so one stays the most.
 fn keeper_behind(kind: Kind) {
+    if kind == Kind::Mapped {
+        wake_keeper();
+        return;
+    }
     RAISED_AT.lock().unwrap_or_else(|e| e.into_inner())[kind as usize] = Some(Instant::now());
-    let was =SPARES[kind as usize].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| Some(raised(s))).unwrap_or(1);
+    let was = SPARES[kind as usize].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| Some(raised(s))).unwrap_or(1);
     if raised(was) != was {
         tracing::info!(
             kind = kind as usize,
@@ -557,8 +565,8 @@ struct Device(ID3D12Device);
 // SAFETY: D3D12 devices are free-threaded.
 unsafe impl Send for Device {}
 
-/// Starts the keeper of `LARP_HEAP_KEEP` (once, at the first heap of the
-/// PC's memory asked for): a thread that, every [`KEEPER_LOOKS`] and
+/// Starts the keeper of `LARP_HEAP_KEEP` (once, at the first heap of a
+/// kept kind asked for): a thread that, every [`KEEPER_LOOKS`] and
 /// whenever a take wakes it ([`wake_keeper`]: a spare was taken into use, or
 /// a take found none), for each kind,
 /// - makes heaps ahead until the kind has its spares empty ([`SPARES`],
@@ -599,9 +607,10 @@ fn start_keeper(device: &ID3D12Device) {
         Ok(handle) => {
             let _ = KEEPER_THREAD.set(handle.thread().clone());
             tracing::info!(
-                "LARP_HEAP_KEEP: heaps of placed buffers in the PC's memory made ahead and touched by larp-heaps, \
-                 one spare kept of each kind taken from (up to {SPARES_MOST} where takes outrun it, one again after \
-                 {} s without), woken when a spare is taken, empty ones kept {} s",
+                "LARP_HEAP_KEEP: heaps of placed buffers in the PC's memory (and the card's memory the CPU maps, \
+                 LARP_MAPPED_PLACED) made ahead and touched by larp-heaps, one spare kept of each kind taken from \
+                 (up to {SPARES_MOST} where takes outrun it, one again after {} s without; one at most of the \
+                 card's), woken when a spare is taken, empty ones kept {} s",
                 QUIET.as_secs(),
                 KEPT_EMPTY.as_secs()
             );
@@ -613,7 +622,11 @@ fn start_keeper(device: &ID3D12Device) {
 /// Whether `kind` has fewer empty heaps than its spares (and may still make
 /// heaps).
 fn needs_spare(kind: Kind) -> bool {
-    if !USED[kind as usize].load(Ordering::Relaxed) || FAILED[kind as usize].load(Ordering::Relaxed) {
+    // (Not while a take makes one of the kind: that one may be the spare.)
+    if !USED[kind as usize].load(Ordering::Relaxed)
+        || FAILED[kind as usize].load(Ordering::Relaxed)
+        || MAKING[kind as usize].load(Ordering::Relaxed) > 0
+    {
         return false;
     }
     let pools = pools();
