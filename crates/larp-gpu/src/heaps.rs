@@ -44,10 +44,12 @@
 //!
 //! **`LARP_HEAP_KEEP=1`** (off by default) changes that for the heaps in
 //! the PC's memory (upload, read-back, shared): a thread of the layer's
-//! makes the next one ahead and touches its pages, and an empty one stays
-//! for a minute at least ([`start_keeper`]): no title or submitting thread
-//! makes such a heap or faults in its fresh pages. Three of the four frames
-//! of 300 ms or more in a 2.8 h session fell where such a heap was made.
+//! makes the next ones ahead and touches their pages, woken as soon as a
+//! take uses a spare, keeping more spares of a kind whose takes outran it,
+//! and an empty one stays for a minute at least ([`start_keeper`]): no title
+//! or submitting thread makes such a heap or faults in its fresh pages.
+//! Three of the four frames of 300 ms or more in a 2.8 h session fell where
+//! such a heap was made.
 //!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
 //! The driver call that makes a heap is made with no lock held; the heap is
@@ -225,11 +227,12 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    if kind != Kind::Card && keep() {
+    let kept = kind != Kind::Card && keep();
+    if kept {
         static KEEPER: std::sync::Once = std::sync::Once::new();
         KEEPER.call_once(|| start_keeper(device));
     }
-    {
+    let behind = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -246,11 +249,24 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
-            return Some((h.heap.clone(), i, at));
+            let heap = h.heap.clone();
+            // `LARP_HEAP_KEEP`: a spare taken into use is made again now,
+            // not at the keeper's next look.
+            if kept && wants_spare(empty_heaps(pool), spares(kind)) {
+                wake_keeper();
+            }
+            return Some((heap, i, at));
         }
         if pool.refused {
             return None;
         }
+        // (The first heap of a kind may be asked for before the keeper ran.)
+        kept && pool.heaps.iter().flatten().next().is_some()
+    };
+    if behind {
+        // The keeper is behind: the heaps it keeps empty did not last until
+        // its next one. It keeps one more of the kind from now on.
+        keeper_behind(kind);
     }
     let mut heap: Option<ID3D12Heap> = None;
     let made = crate::slowframe::timed(
@@ -340,11 +356,64 @@ fn keep() -> bool {
 /// before it goes, when another empty one stays.
 const KEPT_EMPTY: Duration = Duration::from_secs(60);
 
-/// How often the keeper looks at the heaps.
+/// How often the keeper looks at the heaps when no take wakes it.
 const KEEPER_LOOKS: Duration = Duration::from_millis(100);
 
 /// The PC-memory kinds the keeper looks after.
 const KEPT_KINDS: [Kind; 3] = [Kind::Upload, Kind::ReadBack, Kind::Shared];
+
+/// The most empty heaps the keeper keeps of one kind ([`keeper_behind`]).
+const SPARES_MOST: u32 = 3;
+
+/// `LARP_HEAP_KEEP`: the empty heaps the keeper keeps per kind: one at
+/// first, one more each time a take of the kind found none
+/// ([`keeper_behind`]), up to [`SPARES_MOST`].
+static SPARES: [AtomicU32; 4] = [const { AtomicU32::new(1) }; 4];
+
+fn spares(kind: Kind) -> usize {
+    SPARES[kind as usize].load(Ordering::Relaxed) as usize
+}
+
+/// The spares after one more was found missing.
+fn raised(spares: u32) -> u32 {
+    (spares + 1).min(SPARES_MOST)
+}
+
+/// Whether a kind with `empty` empty heaps needs another made to have
+/// `spares`.
+fn wants_spare(empty: usize, spares: usize) -> bool {
+    empty < spares
+}
+
+/// The empty heaps of `pool`.
+fn empty_heaps(pool: &Pool) -> usize {
+    pool.heaps.iter().flatten().filter(|h| h.empty()).count()
+}
+
+/// The keeper's thread, for [`wake_keeper`].
+static KEEPER_THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+/// Has the keeper look now (its spare was taken into use).
+fn wake_keeper() {
+    if let Some(keeper) = KEEPER_THREAD.get() {
+        keeper.unpark();
+    }
+}
+
+/// A take of `kind` found no room and makes a heap itself: the keeper keeps
+/// one more empty heap of the kind from now on (said when that changes), and
+/// looks now.
+fn keeper_behind(kind: Kind) {
+    let was = SPARES[kind as usize].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| Some(raised(s))).unwrap_or(1);
+    if raised(was) != was {
+        tracing::info!(
+            kind = kind as usize,
+            spares = raised(was),
+            "LARP_HEAP_KEEP: a take made its own heap (the keeper was behind): more empty heaps of the kind are kept"
+        );
+    }
+    wake_keeper();
+}
 
 /// The device, for the keeper's thread.
 struct Device(ID3D12Device);
@@ -352,49 +421,60 @@ struct Device(ID3D12Device);
 unsafe impl Send for Device {}
 
 /// Starts the keeper of `LARP_HEAP_KEEP` (once, at the first heap of the
-/// PC's memory asked for): a thread that, every [`KEEPER_LOOKS`], for each
-/// kind that has heaps,
-/// - makes a heap ahead when none of the kind is empty, touches its pages
+/// PC's memory asked for): a thread that, every [`KEEPER_LOOKS`] and
+/// whenever a take wakes it ([`wake_keeper`]: a spare was taken into use, or
+/// a take found none), for each kind,
+/// - makes heaps ahead until the kind has its spares empty ([`SPARES`]; the
+///   first heap of a kind no take asked for yet too), touches their pages
 ///   (one write per 4 KiB through a buffer over the whole heap, kept
-///   mapped) and installs it empty: the next heap the buffers need is
+///   mapped) and installs them empty: the next heaps the buffers need are
 ///   there, made and faulted in, so the threads that take pieces (the
-///   title's, the submitting one) make none and touch no fresh page;
-/// - releases empty heaps that have been empty for [`KEPT_EMPTY`] while
-///   another empty one stays (one spare always kept).
+///   title's, the texture threads, the submitting one) make none and touch
+///   no fresh page;
+/// - releases empty heaps that have been empty for [`KEPT_EMPTY`] but for
+///   the kind's spares, the most recently emptied.
 ///
 /// [`put_back`] releases no heap of these kinds then. A heap a take still
-/// has to make itself (the keeper behind) is made as before.
+/// has to make itself (the keeper behind) is made as before, and has the
+/// keeper keep one more empty heap of the kind ([`keeper_behind`]): with one
+/// spare looked at every 100 ms, a burst of texture uploads took the spare
+/// and the next 128 MB heap was made on the submitting thread (107 ms).
 fn start_keeper(device: &ID3D12Device) {
     let device = Device(device.clone());
     let started = std::thread::Builder::new().name("larp-heaps".into()).spawn(move || {
         let device = device;
         let mut failed = [false; 4];
         loop {
-            std::thread::sleep(KEEPER_LOOKS);
             for kind in KEPT_KINDS {
-                if !failed[kind as usize] && needs_spare(kind) {
+                // (Bounded: each heap made counts as empty until taken.)
+                while !failed[kind as usize] && needs_spare(kind) {
                     failed[kind as usize] = !make_ahead(&device.0, kind);
                 }
                 release_idle(kind);
             }
+            std::thread::park_timeout(KEEPER_LOOKS);
         }
     });
     match started {
-        Ok(_) => tracing::info!(
-            "LARP_HEAP_KEEP: heaps of placed buffers in the PC's memory made ahead and touched by larp-heaps, one spare \
-             each kept, empty ones kept {} s",
-            KEPT_EMPTY.as_secs()
-        ),
+        Ok(handle) => {
+            let _ = KEEPER_THREAD.set(handle.thread().clone());
+            tracing::info!(
+                "LARP_HEAP_KEEP: heaps of placed buffers in the PC's memory made ahead and touched by larp-heaps, \
+                 one spare each kept (up to {SPARES_MOST} where takes outrun it), woken when a spare is taken, \
+                 empty ones kept {} s",
+                KEPT_EMPTY.as_secs()
+            );
+        }
         Err(e) => tracing::warn!(error = %e, "LARP_HEAP_KEEP: no keeper thread: heaps are made and released as before"),
     }
 }
 
-/// Whether `kind` has heaps but none empty (and may still make them).
+/// Whether `kind` has fewer empty heaps than its spares (and may still make
+/// heaps).
 fn needs_spare(kind: Kind) -> bool {
     let pools = pools();
     let pool = &pools[kind as usize];
-    let mut heaps = pool.heaps.iter().flatten();
-    !pool.refused && heaps.clone().next().is_some() && !heaps.any(Heap::empty)
+    !pool.refused && wants_spare(empty_heaps(pool), spares(kind))
 }
 
 /// A heap of `kind` made, touched and installed empty by the keeper;
@@ -453,24 +533,34 @@ fn touch(device: &ID3D12Device, kind: Kind, heap: &ID3D12Heap) -> Option<ID3D12R
     }
 }
 
+/// Of the empty heaps `empty` (number, empty since), those to release at
+/// `now`: empty for [`KEPT_EMPTY`], but for the `keep` emptied most
+/// recently.
+fn idle(empty: &[(usize, Instant)], keep: usize, now: Instant) -> Vec<usize> {
+    let mut by_age = empty.to_vec();
+    by_age.sort_by_key(|&(_, since)| std::cmp::Reverse(since));
+    by_age
+        .into_iter()
+        .skip(keep)
+        .filter(|&(_, since)| now.saturating_duration_since(since) >= KEPT_EMPTY)
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// `LARP_HEAP_KEEP`: the empty heaps of `kind` that have been empty for
-/// [`KEPT_EMPTY`] go, but for the one empty most recently.
+/// [`KEPT_EMPTY`] go, but for the kind's spares, the most recently emptied.
 fn release_idle(kind: Kind) {
     let gone: Vec<Heap> = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
+        let now = Instant::now();
         let empty: Vec<(usize, Instant)> = pool
             .heaps
             .iter()
             .enumerate()
-            .filter_map(|(i, h)| h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since.unwrap_or_else(Instant::now))))
+            .filter_map(|(i, h)| h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since.unwrap_or(now))))
             .collect();
-        let Some(&(spare, _)) = empty.iter().max_by_key(|&&(_, since)| since) else { return };
-        empty
-            .iter()
-            .filter(|&&(i, since)| i != spare && since.elapsed() >= KEPT_EMPTY)
-            .filter_map(|&(i, _)| pool.heaps[i].take())
-            .collect()
+        idle(&empty, spares(kind).max(1), now).into_iter().filter_map(|i| pool.heaps[i].take()).collect()
     };
     // Dropped outside the lock: the host's release of the heaps.
     for h in gone {
@@ -743,6 +833,40 @@ mod tests {
         free.give_back(0, MOST);
         assert!(free.empty(MOST));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &MOST)]);
+    }
+
+    #[test]
+    fn the_keeper_keeps_one_more_spare_each_time_it_was_behind_up_to_the_most() {
+        assert_eq!(raised(1), 2);
+        assert_eq!(raised(2), 3);
+        assert_eq!(raised(SPARES_MOST), SPARES_MOST);
+        // A kind no take asked for yet has none empty: one is made ahead.
+        assert!(wants_spare(0, 1));
+        assert!(!wants_spare(1, 1));
+        assert!(wants_spare(1, 2));
+        assert!(!wants_spare(3, 2));
+    }
+
+    #[test]
+    fn idle_heaps_go_but_the_spares_most_recently_emptied() {
+        let t0 = Instant::now();
+        let t = |s: u64| t0 + Duration::from_secs(s);
+        let empty = [(0, t(0)), (1, t(30)), (2, t(100)), (3, t(5))];
+        let now = t(110);
+        // One spare: the one emptied at 100 s stays; the rest have been
+        // empty for 60 s or more and go.
+        let mut gone = idle(&empty, 1, now);
+        gone.sort_unstable();
+        assert_eq!(gone, vec![0, 1, 3]);
+        // At 80 s the one emptied at 30 s is not idle yet.
+        let mut gone = idle(&empty, 1, t(80));
+        gone.sort_unstable();
+        assert_eq!(gone, vec![0, 3]);
+        // Three spares: 100, 30 and 5 s stay; 0 s goes.
+        assert_eq!(idle(&empty, 3, now), vec![0]);
+        // None empty long enough.
+        assert!(idle(&empty, 1, t(40)).is_empty());
+        assert!(idle(&[], 1, now).is_empty());
     }
 
     #[test]
