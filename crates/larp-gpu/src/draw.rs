@@ -7218,8 +7218,26 @@ impl State {
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
+            // `LARP_ARGS_CHECK`: a listed program's records, read on the
+            // card as the execution will read them (`crate::argscheck`).
+            let args_checked = kind != DISPATCH && crate::argscheck::checks(p) && {
+                let mut ring = list.args_checks();
+                ring.take(p, kind, stride).is_some_and(|entry| {
+                    let made = crate::indirect::record_check_draws(
+                        list,
+                        (&args.buffer, offset),
+                        counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+                        (kind, stride, max),
+                        entry,
+                    );
+                    if !made {
+                        ring.untake();
+                    }
+                    made
+                })
+            };
             // (A clamp or a check bound its own compute pipeline and root.)
-            if !unclamped || checked {
+            if !unclamped || checked || args_checked {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }

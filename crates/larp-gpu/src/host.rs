@@ -3693,6 +3693,9 @@ pub(crate) struct HostList {
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
     notes: Mutex<Vec<Note>>,
+    /// `LARP_ARGS_CHECK`: the ring of the list's record checks and what
+    /// they checked (`crate::argscheck`).
+    args_checks: Mutex<crate::argscheck::OnList>,
     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
     pix_depth: std::sync::atomic::AtomicU32,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
@@ -7939,6 +7942,10 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    // `LARP_ARGS_CHECK`: what the list's record checks found.
+    if crate::argscheck::on() {
+        list.args_checks.lock().unwrap_or_else(|e| e.into_inner()).landed();
+    }
     // Diagnostics: the constants the list read in the heap view, against
     // what they held at its submission.
     #[cfg(feature = "diagnostics")]
@@ -8234,6 +8241,7 @@ impl Host {
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
+                args_checks: Mutex::default(),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
@@ -12501,6 +12509,9 @@ impl HostList {
             (c.1, c.2) = (0, false);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if crate::argscheck::on() {
+            self.args_checks.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.pix_depth.store(0, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -13782,6 +13793,11 @@ impl HostList {
         let buffer = self.indirect_scratch(at.checked_add(size)?)?;
         self.deferred().indirect_used = at + size;
         Some((buffer, at))
+    }
+
+    /// `LARP_ARGS_CHECK`: the list's record checks (`crate::argscheck`).
+    pub(crate) fn args_checks(&self) -> std::sync::MutexGuard<'_, crate::argscheck::OnList> {
+        self.args_checks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The list uses the buffer object `object` (`crate::bufobj`) while a
@@ -20332,6 +20348,7 @@ pub(crate) mod pix_test_support {
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
             notes: Mutex::default(),
+            args_checks: Mutex::default(),
             pix_depth: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
             stamps: OnceLock::new(),

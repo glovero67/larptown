@@ -657,6 +657,140 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     true
 }
 
+/// The check of draw and mesh records executed as made (`LARP_ARGS_CHECK`,
+/// `crate::argscheck`): one group reads up to `min(max, count)` records
+/// ([`CHECK_MOST`] at most) and writes one entry of eight words: the
+/// largest vertex or index count (mesh: groups in x), the largest instance
+/// count (mesh: the larger of y and z), the largest product of the two
+/// (saturating), the count buffer's value (all ones without one), `max`,
+/// the records read, the records with an all-ones word among the two, and
+/// the records that draw anything. It writes nothing else.
+const CHECK_SOURCE: &str = r#"
+cbuffer Check : register(b0) {
+    uint kind;
+    uint stride;
+    uint records;
+    uint args_offset;
+    uint has_count;
+    uint count_offset;
+};
+StructuredBuffer<uint> src_args : register(t0);
+StructuredBuffer<uint> count_buf : register(t1);
+RWStructuredBuffer<uint> entry : register(u0);
+static const uint MOST = 16384u;
+groupshared uint seen[5];
+[numthreads(64, 1, 1)]
+void main(uint gi : SV_GroupIndex) {
+    if (gi < 5u) {
+        seen[gi] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint given = 0xffffffffu;
+    uint n = records;
+    if ((has_count & 1u) != 0u) {
+        given = count_buf[count_offset / 4u];
+        n = min(n, given);
+    }
+    n = min(n, MOST);
+    uint stride_words = stride / 4u;
+    uint was;
+    for (uint i = gi; i < n; i += 64u) {
+        uint at = (args_offset / 4u) + i * stride_words;
+        uint a = src_args[at];
+        uint b = src_args[at + 1u];
+        if (kind == 10u) {
+            b = max(b, src_args[at + 2u]);
+        }
+        uint product = (b != 0u && a > 0xffffffffu / b) ? 0xffffffffu : a * b;
+        InterlockedMax(seen[0], a, was);
+        InterlockedMax(seen[1], b, was);
+        InterlockedMax(seen[2], product, was);
+        if (a == 0xffffffffu || b == 0xffffffffu) {
+            InterlockedAdd(seen[3], 1u, was);
+        }
+        if (product != 0u) {
+            InterlockedAdd(seen[4], 1u, was);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0u) {
+        entry[0] = seen[0];
+        entry[1] = seen[1];
+        entry[2] = seen[2];
+        entry[3] = given;
+        entry[4] = records;
+        entry[5] = n;
+        entry[6] = seen[3];
+        entry[7] = seen[4];
+    }
+}
+"#;
+
+/// The most records [`record_check_draws`] reads of one execution.
+#[cfg(test)]
+const CHECK_MOST: u32 = 16_384;
+
+fn draw_check() -> Option<&'static Clamp> {
+    static CHECK: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    CHECK
+        .get_or_init(|| {
+            let device = &host()?.device;
+            match make_from(device, CHECK_SOURCE) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no indirect record check: LARP_ARGS_CHECK does nothing");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// `LARP_ARGS_CHECK`: in `list`, before the execution of the draw or mesh
+/// records at `src` (`kind`, `stride`, `max`, the count at `count`), one
+/// group of [`CHECK_SOURCE`] that reads them as the execution will and
+/// writes its eight words at `entry` (a place of the list's ring,
+/// `crate::argscheck`). Nothing the execution reads is written, so no
+/// barrier follows; the title's barrier into execute-indirect, widened to
+/// compute reads (`crate::barriers` `Read::widen`), orders its reads.
+/// Replaces the list's compute root signature and pipeline (callers bind
+/// theirs after). False, with nothing recorded, if the layout or the
+/// check is not there.
+pub(crate) fn record_check_draws(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, max): (u32, u32, u32),
+    entry: u64,
+) -> bool {
+    let Some(bytes) = validate_layout((kind, stride, max), src.1, count.map(|(_, off)| off)) else {
+        return false;
+    };
+    let Some(c) = draw_check() else { return false };
+    let Some((src_gpu, args_offset, count_gpu, has_count, count_offset)) = gpu_places(src, bytes, count) else {
+        return false;
+    };
+    if !entry.is_multiple_of(4) {
+        return false;
+    }
+    let constants = [kind, stride, max, args_offset, has_count, count_offset];
+    // SAFETY: an open list; our root signature and pipeline; the record's
+    // and count's buffers and the ring, live. Only the entry is written.
+    unsafe {
+        let l = &list.list;
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src_gpu);
+        l.SetComputeRootShaderResourceView(2, count_gpu);
+        l.SetComputeRootUnorderedAccessView(3, entry);
+        // Not in the shader; set, as every parameter is.
+        l.SetComputeRootUnorderedAccessView(4, entry);
+        l.Dispatch(1, 1, 1);
+    }
+    true
+}
+
 /// Diagnostics, from the budget words of a list's last run (word 7: exempt
 /// records that asked more than [`PART`] groups in a dimension; word 8: the
 /// largest x one asked; word 9: the tag of a program one of them was of,
@@ -711,45 +845,54 @@ fn record_clamp_at(
     ) else {
         return false;
     };
-    // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    // SAFETY: a live D3D12 buffer resource.
+    let dst_gpu = unsafe { dst.GetGPUVirtualAddress() + dst_at };
+    if !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
     }
-    let (src_gpu, args_offset) = match src_offset
-        .checked_add(bytes)
-        .filter(|&end| end <= u64::from(u32::MAX))
-    {
+    let Some((src_gpu, args_offset, count_gpu, has_count, count_offset)) =
+        gpu_places((src, src_offset), bytes, count)
+    else {
+        return false;
+    };
+    let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
+    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
+    true
+}
+
+/// Where a pass reads the records (`bytes` of them at `src`) and the count:
+/// the records' GPU address and offset from it in bytes (rebased when the
+/// offset does not fit 32 bits), the count's address, whether there is
+/// one (bit 0), and its offset. `None` if an address is not 4-byte aligned.
+fn gpu_places(
+    (src, src_offset): (&ID3D12Resource, u64),
+    bytes: u64,
+    count: Option<(&ID3D12Resource, u64)>,
+) -> Option<(u64, u32, u64, u32, u32)> {
+    // SAFETY: a live D3D12 buffer resource.
+    let src_base = unsafe { src.GetGPUVirtualAddress() };
+    if !src_base.is_multiple_of(4) {
+        return None;
+    }
+    let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
         Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
+        None => (src_base.checked_add(src_offset)?, 0),
     };
     let (count_gpu, has_count, count_offset) = match count {
         Some((buf, off)) => {
             // SAFETY: a live D3D12 buffer resource.
             let base = unsafe { buf.GetGPUVirtualAddress() };
             if !base.is_multiple_of(4) {
-                return false;
+                return None;
             }
             match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
                 Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
+                None => (base.checked_add(off)?, 1u32, 0u32),
             }
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
-    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
-    true
+    Some((src_gpu, args_offset, count_gpu, has_count, count_offset))
 }
 
 /// One pass of the clamp: the source, count (or table) and destination
@@ -797,7 +940,51 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
+    use super::{CHECK_MOST, CHECK_SOURCE, IN_PARTS, SOURCE, make_for, record_clamp_at};
+
+    /// `source` compiled as the host compiles it: its errors, if any.
+    fn compile_errors(source: &str, defines: &[(PCSTR, PCSTR)]) -> Option<String> {
+        use windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO;
+        let mut macros: Vec<D3D_SHADER_MACRO> = defines
+            .iter()
+            .map(|&(name, definition)| D3D_SHADER_MACRO { Name: name, Definition: definition })
+            .collect();
+        macros.push(D3D_SHADER_MACRO::default());
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: the source, macros and literals live for the call.
+        let res = unsafe {
+            D3DCompile(
+                source.as_ptr().cast(),
+                source.len(),
+                PCSTR::null(),
+                Some(macros.as_ptr()),
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        if res.is_ok() && code.is_some() {
+            return None;
+        }
+        let text = errors.map(|e| {
+            // SAFETY: the blob's own bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
+            String::from_utf8_lossy(bytes).into_owned()
+        });
+        Some(format!("{res:?}: {}", text.unwrap_or_default()))
+    }
+
+    #[test]
+    fn record_check_shader_compiles_and_reads_at_most_its_bound() {
+        assert_eq!(compile_errors(CHECK_SOURCE, &[]), None);
+        assert!(CHECK_SOURCE.contains(&format!("static const uint MOST = {CHECK_MOST}u;")));
+        assert!(CHECK_SOURCE.contains("n = min(n, MOST);"));
+    }
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
