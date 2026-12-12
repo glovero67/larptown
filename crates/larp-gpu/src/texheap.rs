@@ -171,7 +171,11 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    let texture = unsafe { ID3D12Resource::from_raw(texture) };
+    // Held once here: what `crate::texreuse` measures a texture held by
+    // one alone against.
+    crate::texreuse::fresh(&texture);
+    Some(texture)
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken

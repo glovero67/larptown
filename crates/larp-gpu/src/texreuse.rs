@@ -77,7 +77,7 @@ fn cap() -> u64 {
 /// threads (`crate::texevents`), unless each is set itself.
 pub(crate) fn ahead() -> bool {
     static AHEAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("LARP_TEX_AHEAD").is_ok_and(|v| v.trim() == "1"))
+    *AHEAD.get_or_init(|| larp_core::switch::on("LARP_TEX_AHEAD"))
 }
 
 /// Whether textures are kept and used again.
@@ -221,13 +221,59 @@ fn with_store<R>(f: impl FnOnce(&mut Store<Texture>) -> R) -> R {
 /// Whether the card has room for kept textures ([`submission`]'s look).
 static ROOM: AtomicBool = AtomicBool::new(true);
 
-/// Taken, kept, refused (store full or no room), let go by the trim; since
-/// the last line.
-static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Taken, kept, refused (store full or no room), let go by the trim, let go
+/// as something still held it; since the last line.
+static COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 const TAKEN: usize = 0;
 const KEPT: usize = 1;
 const REFUSED: usize = 2;
 const TRIMMED: usize = 3;
+const HELD: usize = 4;
+
+/// The references a texture just made by `crate::texheap` has while its
+/// maker holds it once (the runtime, the debug layer or the allocator may
+/// hold their own); 0 until one was counted ([`fresh`]).
+static BASELINE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `texture`'s reference count now (an `AddRef` and a `Release`: the count
+/// is as it was).
+fn references(texture: &ID3D12Resource) -> u32 {
+    use windows::core::Interface;
+    let raw = texture.as_raw();
+    // SAFETY: a live COM object: its first field is its method table, whose
+    // first methods are `IUnknown`'s; one reference taken and given back.
+    unsafe {
+        let methods = *raw.cast::<*const windows::core::IUnknown_Vtbl>();
+        ((*methods).AddRef)(raw);
+        ((*methods).Release)(raw)
+    }
+}
+
+/// A texture `crate::texheap` just made, held once by its maker: its
+/// references are the baseline the store goes by ([`sole`]), counted once.
+pub(crate) fn fresh(texture: &ID3D12Resource) {
+    if on() && BASELINE.load(Relaxed) == 0 {
+        let _ = BASELINE.compare_exchange(0, references(texture), Relaxed, Relaxed);
+    }
+}
+
+/// Whether a texture with `references` is held by its giver alone, against
+/// `baseline` ([`fresh`]; 0: not known, so not).
+fn sole(references: u32, baseline: u32) -> bool {
+    baseline != 0 && references == baseline
+}
+
+/// Bytes the store gave up in a frame for the card's room ([`submission`]):
+/// the frame and the bytes.
+static GIVEN_UP: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
+
+/// The bytes the store gave up this frame for the card's room: free space
+/// of the streamed textures' heaps once they are let go, which `crate::mips`
+/// counts before it drops a kept texture of its own.
+pub(crate) fn given_up() -> u64 {
+    let (frame, bytes) = *GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+    if frame == crate::frame::current() { bytes } else { 0 }
+}
 
 /// A kept texture of description `desc` and its bytes, if there is one.
 pub(crate) fn take(desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Resource, u64)> {
@@ -263,6 +309,13 @@ impl Back {
 impl Drop for Back {
     fn drop(&mut self) {
         let Some(texture) = self.texture.take() else { return };
+        // A slot that still shows it (a view's kept reference, a staged
+        // one) would show the next texture's bytes: only a texture nothing
+        // else holds is kept.
+        if !sole(references(&texture), BASELINE.load(Relaxed)) {
+            COUNT[HELD].fetch_add(1, Relaxed);
+            return;
+        }
         let limit = if ROOM.load(Relaxed) { cap() } else { 0 };
         let refused = with_store(|s| s.put(self.key, Texture(texture), self.bytes, Instant::now(), limit).err());
         // (Let go after the lock.)
@@ -314,26 +367,44 @@ pub(crate) fn submission() {
     if LOOKED.swap(frame, Relaxed) == frame {
         return;
     }
-    let room = crate::cardmem::figures().is_none_or(|f| f.used.saturating_add(f.reserve()) <= f.target());
+    // What the card is asked to give up, as `crate::mips` reckons it: the use
+    // with the reserve over the target, less the free space of the streamed
+    // textures' heaps. The store gives that up first, before `crate::mips`
+    // (called after this in the same submission) drops kept textures, which
+    // are worth more.
+    let (room, need) = crate::cardmem::figures().map_or((true, 0), |f| {
+        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let free = crate::texheap::bytes().map_or(0, |[heaps, taken]| heaps.saturating_sub(taken));
+        (asked == 0, asked.saturating_sub(free))
+    });
     ROOM.store(room, Relaxed);
     let now = Instant::now();
-    let (gone, kept) = with_store(|s| (s.trim(if room { cap() } else { 0 }, now, KEPT_FOR), (s.count, s.bytes)));
+    let (gone, released, kept) = with_store(|s| {
+        let before = s.bytes;
+        let limit = if room { cap() } else { s.bytes.saturating_sub(need) };
+        let gone = s.trim(limit, now, KEPT_FOR);
+        (gone, before - s.bytes, (s.count, s.bytes))
+    });
+    if !room {
+        *GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner()) = (frame, released);
+    }
     COUNT[TRIMMED].fetch_add(gone.len() as u64, Relaxed);
     let_go(gone);
     static SAID: Mutex<Option<Instant>> = Mutex::new(None);
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.is_none_or(|at| at.elapsed() >= SAID_EVERY) {
         *said = Some(now);
-        let c: [u64; 4] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
+        let c: [u64; 5] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
         tracing::info!(
             "texture reuse: {} kept ({} MB, cap {} MB, room {room}); since the last line {} used again, {} kept, \
-             {} let go (full or no room), {} let go by the trim",
+             {} let go (full or no room), {} let go held elsewhere, {} let go by the trim",
             kept.0,
             kept.1 >> 20,
             cap() >> 20,
             c[TAKEN],
             c[KEPT],
             c[REFUSED],
+            c[HELD],
             c[TRIMMED]
         );
     }
@@ -345,6 +416,19 @@ mod tests {
 
     fn key(width: u64) -> Key {
         Key { dimension: 3, alignment: 0, width, height: 256, depth: 1, mips: 9, format: 71, samples: (1, 0), layout: 0, flags: 0 }
+    }
+
+    #[test]
+    fn only_a_texture_held_by_its_giver_alone_is_kept() {
+        // Baseline 1: a fresh texture's maker holds the only reference.
+        assert!(sole(1, 1));
+        // A slot's kept view still holds it.
+        assert!(!sole(2, 1));
+        // The debug layer holds one of its own on every texture.
+        assert!(sole(2, 2));
+        assert!(!sole(3, 2));
+        // No texture counted yet: nothing is kept.
+        assert!(!sole(1, 0));
     }
 
     #[test]

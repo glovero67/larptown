@@ -18475,8 +18475,20 @@ impl Host {
     #[track_caller]
     pub(crate) fn shared_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         static PLACED: OnceLock<bool> = OnceLock::new();
-        if *PLACED.get_or_init(|| larp_core::switch::on("LARP_SHARED_PLACED"))
-            && let Some(buffer) = crate::heaps::buffer(
+        let placed = *PLACED.get_or_init(|| {
+            let on = larp_core::switch::on("LARP_SHARED_PLACED");
+            if on && !larp_core::switch::on("LARP_HEAP_KEEP") {
+                tracing::info!(
+                    "LARP_SHARED_PLACED without LARP_HEAP_KEEP: shared buffers are placed in heaps made where a take \
+                     finds no room, not ahead"
+                );
+            }
+            on
+        });
+        // A taker may drop the buffer while a submission still uses it, as
+        // one may a committed buffer: its piece is given back once none does.
+        if placed
+            && let Some(buffer) = crate::heaps::buffer_given_back_later(
                 &self.device,
                 crate::heaps::Kind::Shared,
                 pool,
@@ -18493,7 +18505,7 @@ impl Host {
                 if crate::slowframe::timed(crate::slowframe::Made::Map, 0, || buffer.Map(0, None, Some(&mut data))).is_ok()
                     && !data.is_null()
                 {
-                    std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize);
+                    std::ptr::write_bytes(data.cast::<u8>(), 0, size.max(1) as usize);
                     note_buffer("shared", &buffer, size);
                     return Some((buffer, data.cast()));
                 }

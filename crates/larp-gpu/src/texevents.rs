@@ -1260,9 +1260,19 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        (f(bytes), missing)
+        let r = f(bytes);
+        // Each thread that reads (up to `THREADS_MOST` texture threads, the
+        // drain, the title's) keeps its buffer: one grown past
+        // `READ_KEPT_MOST` by a large texture is let go after it.
+        if read.capacity() > READ_KEPT_MOST {
+            *read = Vec::new();
+        }
+        (r, missing)
     })
 }
+
+/// The most bytes a thread's read buffer ([`with_runs`]) keeps between reads.
+const READ_KEPT_MOST: usize = 16 << 20;
 
 /// Diagnostics: the levels an entry shows were not all there at its read
 /// (`missing` bytes of them, read as zeros): counted, and followed until a

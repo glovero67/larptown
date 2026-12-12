@@ -1711,7 +1711,9 @@ impl Store {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
+        // What `crate::texreuse` gave up for it this frame is counted free:
+        // its kept textures, worth less, go first.
+        let mut free = heaps.saturating_sub(taken) + going + crate::texreuse::given_up();
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
