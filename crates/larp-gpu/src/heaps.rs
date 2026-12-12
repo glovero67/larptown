@@ -43,7 +43,8 @@
 //! submission may use it.
 //!
 //! **`LARP_HEAP_KEEP=1`** (off by default) changes that for the heaps in
-//! the PC's memory (upload, read-back, shared): a thread of the layer's
+//! the PC's memory (upload, read-back, shared) and the card's memory the CPU
+//! maps (`LARP_MAPPED_PLACED=1`'s): a thread of the layer's
 //! makes the next ones ahead and touches their pages, woken as soon as a
 //! take uses a spare, keeping more spares of a kind whose takes outran it,
 //! and an empty one stays for a minute at least ([`start_keeper`]): no title
@@ -93,12 +94,24 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// The card's memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`,
+    /// write-combined) and shaders read and write
+    /// (`Host::card_mapped_buffer_as`'s, `LARP_MAPPED_PLACED=1`).
+    Mapped = 4,
 }
+
+/// The kinds.
+const KINDS: usize = 5;
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if self.on_card() { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+    }
+
+    /// Its heaps are in the card's memory.
+    fn on_card(self) -> bool {
+        matches!(self, Kind::Card | Kind::Mapped)
     }
 }
 
@@ -194,7 +207,8 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
+static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([
+    Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
@@ -205,7 +219,7 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -222,6 +236,12 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
+///
+/// `LARP_HEAP_KEEP`: a take short of room while a heap of the kind is being
+/// made (by the keeper or another take, [`MAKING`]) waits for it, up to
+/// [`HEAP_WAIT`], and looks again, instead of making one more: 17 of the
+/// title's threads short of upload memory at once made 17 heaps of 128 MB in
+/// one frame (2.2 GB, 13.8 s of creations together, 1.7 s of frame).
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let kept = kind != Kind::Card && keep();
@@ -229,8 +249,21 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         static KEEPER: std::sync::Once = std::sync::Once::new();
         KEEPER.call_once(|| start_keeper(device));
     }
-    let behind = {
+    let mut waits = 0;
+    let (behind, making) = loop {
         let mut pools = pools();
+        if kept && waits < WAITS_MOST && MAKING[kind as usize].load(Ordering::Relaxed) > 0 && !fits(&pools[kind as usize], len) {
+            waits += 1;
+            let at = crate::slowframe::on().then(Instant::now);
+            let waited = MADE
+                .wait_timeout_while(pools, HEAP_WAIT, |_| MAKING[kind as usize].load(Ordering::Relaxed) > 0)
+                .unwrap_or_else(|e| e.into_inner());
+            drop(waited);
+            if let Some(at) = at {
+                crate::slowframe::made_many(crate::slowframe::Made::HeapWait, 1, 0, at.elapsed());
+            }
+            continue;
+        }
         let pool = &mut pools[kind as usize];
         let fullest = pool
             .heaps
@@ -249,8 +282,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             let heap = h.heap.clone();
             // `LARP_HEAP_KEEP`: a spare taken into use is made again now,
             // not at the keeper's next look.
-            if kept && !FAILED[kind as usize].load(Ordering::Relaxed) && wants_spare(empty_heaps(pool), spares(kind)) {
-                wake_keeper();
+            if kept && !FAILED[kind as usize].load(Ordering::Relaxed) {
+                let empty = empty_heaps(pool);
+                if near_miss(empty, spares(kind)) {
+                    RAISED_AT.lock().unwrap_or_else(|e| e.into_inner())[kind as usize] = Some(Instant::now());
+                }
+                if wants_spare(empty, spares(kind)) {
+                    wake_keeper();
+                }
             }
             return Some((heap, i, at));
         }
@@ -259,7 +298,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         // (The first heap of a kind is made here: the keeper makes heaps
         // only of kinds taken from.)
-        kept && !FAILED[kind as usize].load(Ordering::Relaxed) && pool.heaps.iter().flatten().next().is_some()
+        let behind = kept && !FAILED[kind as usize].load(Ordering::Relaxed) && pool.heaps.iter().flatten().next().is_some();
+        break (behind, kept.then(|| Making::start(kind)));
     };
     if kept {
         USED[kind as usize].store(true, Ordering::Relaxed);
@@ -271,7 +311,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     }
     let mut heap: Option<ID3D12Heap> = None;
     let made = crate::slowframe::timed(
-        if kind == Kind::Card { crate::slowframe::Made::Heap } else { crate::slowframe::Made::PcHeap },
+        if kind.on_card() { crate::slowframe::Made::Heap } else { crate::slowframe::Made::PcHeap },
         HEAP,
         // SAFETY: plain creation.
         || unsafe { device.CreateHeap(&heap_desc(kind), &mut heap) },
@@ -292,7 +332,49 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         empty_since: None,
     };
     let number = install(kind, made);
+    // (Its waiters look again now.)
+    drop(making);
     Some((heap, number, 0))
+}
+
+/// Heaps of each kind being made (by a take or the keeper), changed under
+/// `POOLS`'s lock; [`MADE`] tells the takes waiting for one.
+static MAKING: [AtomicU32; KINDS] = [const { AtomicU32::new(0) }; KINDS];
+
+/// Told when a heap of any kind was made (or could not be).
+static MADE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// The longest a take waits for a heap another is making: one was seen to
+/// take 1.5 s with 17 made at once.
+const HEAP_WAIT: Duration = Duration::from_secs(2);
+
+/// The most waits of one take before it makes a heap itself.
+const WAITS_MOST: u32 = 4;
+
+/// A heap of a kind being made, counted in [`MAKING`] until dropped (with
+/// `POOLS`'s lock not held: it takes it).
+struct Making(Kind);
+
+impl Making {
+    /// Counted; called with `POOLS`'s lock held.
+    fn start(kind: Kind) -> Making {
+        MAKING[kind as usize].fetch_add(1, Ordering::Relaxed);
+        Making(kind)
+    }
+}
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        let pools = pools();
+        MAKING[self.0 as usize].fetch_sub(1, Ordering::Relaxed);
+        drop(pools);
+        MADE.notify_all();
+    }
+}
+
+/// Whether some heap of `pool` has a free piece of `len` bytes.
+fn fits(pool: &Pool, len: u64) -> bool {
+    pool.heaps.iter().flatten().any(|h| h.free.fit(len).is_some())
 }
 
 /// The description of a heap of `kind`.
@@ -303,6 +385,7 @@ fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            Kind::Mapped => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_CUSTOM,
                 CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -323,7 +406,12 @@ fn made_heap(device: &ID3D12Device, kind: Kind, heap: &ID3D12Heap) {
     crate::residency::set_heap(
         device,
         heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+        match kind {
+            Kind::Card => crate::residency::Priority::Critical,
+            // As `Host::card_mapped_buffer_as`'s committed buffers.
+            Kind::Mapped => crate::residency::Priority::Elevated,
+            _ => crate::residency::Priority::Low,
+        },
     );
     crate::host::name(heap, || "a heap of placed buffers".into());
 }
@@ -360,7 +448,7 @@ const KEPT_EMPTY: Duration = Duration::from_secs(60);
 const KEEPER_LOOKS: Duration = Duration::from_millis(100);
 
 /// The PC-memory kinds the keeper looks after.
-const KEPT_KINDS: [Kind; 3] = [Kind::Upload, Kind::ReadBack, Kind::Shared];
+const KEPT_KINDS: [Kind; 4] = [Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Mapped];
 
 /// The most empty heaps the keeper keeps of one kind ([`keeper_behind`]).
 const SPARES_MOST: u32 = 3;
@@ -368,15 +456,25 @@ const SPARES_MOST: u32 = 3;
 /// `LARP_HEAP_KEEP`: the empty heaps the keeper keeps per kind: one at
 /// first, one more each time a take of the kind found none
 /// ([`keeper_behind`]), up to [`SPARES_MOST`].
-static SPARES: [AtomicU32; 4] = [const { AtomicU32::new(1) }; 4];
+static SPARES: [AtomicU32; KINDS] = [const { AtomicU32::new(1) }; KINDS];
 
 /// When each kind's spares were last raised ([`keeper_behind`]): after
 /// [`QUIET`] with no raise they are one again ([`decayed`]), and the empty
 /// heaps past it go by the rule for idle ones ([`release_idle`]).
-static RAISED_AT: Mutex<[Option<Instant>; 4]> = Mutex::new([None; 4]);
+static RAISED_AT: Mutex<[Option<Instant>; KINDS]> = Mutex::new([None; KINDS]);
 
-/// How long a kind's spares stay raised with no take outrunning them.
-const QUIET: Duration = Duration::from_secs(60);
+/// How long a kind's spares stay raised with no take outrunning them or
+/// coming near to ([`near_miss`]). A take of upload memory that found no
+/// spare made its 128 MB heap on the submitting thread in 190 ms; a minute
+/// after, the raised spare had gone again.
+const QUIET: Duration = Duration::from_secs(300);
+
+/// Whether a take that left `empty` empty heaps of a kind with `spares`
+/// used one of the spares raised past the first: the raise was needed, and
+/// stays ([`decay`] counts from now).
+fn near_miss(empty: usize, spares: usize) -> bool {
+    spares > 1 && empty + 1 < spares
+}
 
 /// The spares of a kind last raised `since` ago.
 fn decayed(spares: u32, since: Duration) -> u32 {
@@ -385,11 +483,11 @@ fn decayed(spares: u32, since: Duration) -> u32 {
 
 /// The kinds a take of `LARP_HEAP_KEEP` asked for: the keeper makes heaps
 /// ahead only of those, not of kinds the run never uses.
-static USED: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+static USED: [AtomicBool; KINDS] = [const { AtomicBool::new(false) }; KINDS];
 
 /// The kinds of which the keeper could not make a heap: it makes no more of
 /// them, and takes no longer raise their spares or wake it for them.
-static FAILED: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+static FAILED: [AtomicBool; KINDS] = [const { AtomicBool::new(false) }; KINDS];
 
 /// The keeper's look at `kind`'s spares: back to one after [`QUIET`].
 fn decay(kind: Kind, now: Instant) {
@@ -527,6 +625,11 @@ fn needs_spare(kind: Kind) -> bool {
 /// `false` where none could be made (said once; the keeper makes no more of
 /// the kind, takes still try).
 fn make_ahead(device: &ID3D12Device, kind: Kind) -> bool {
+    // Takes short of room meanwhile wait for it ([`take`]).
+    let making = {
+        let _pools = pools();
+        Making::start(kind)
+    };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&heap_desc(kind), &mut heap) };
@@ -537,6 +640,7 @@ fn make_ahead(device: &ID3D12Device, kind: Kind) -> bool {
     made_heap(device, kind, &heap);
     let _ = touch(device, kind, &heap);
     install(kind, Heap { heap, free: Free::all(HEAP), empty_since: Some(Instant::now()) });
+    drop(making);
     true
 }
 
@@ -551,7 +655,7 @@ fn touch(device: &ID3D12Device, kind: Kind, heap: &ID3D12Heap) -> Option<()> {
     let state = match kind {
         Kind::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
         Kind::ReadBack => D3D12_RESOURCE_STATE_COPY_DEST,
-        Kind::Card | Kind::Shared => D3D12_RESOURCE_STATE_COMMON,
+        Kind::Card | Kind::Shared | Kind::Mapped => D3D12_RESOURCE_STATE_COMMON,
     };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -652,7 +756,11 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+        let place = if kind == Kind::Card as usize || kind == Kind::Mapped as usize {
+            crate::hostmem::Place::Card
+        } else {
+            crate::hostmem::Place::Pc
+        };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
@@ -948,6 +1056,18 @@ mod tests {
         assert!(!wants_spare(1, 1));
         assert!(wants_spare(1, 2));
         assert!(!wants_spare(3, 2));
+    }
+
+    #[test]
+    fn a_take_into_a_raised_spare_keeps_the_raise() {
+        // One spare: never a near miss.
+        assert!(!near_miss(0, 1));
+        // Two kept: the first taken into use leaves one empty, the raise
+        // not touched yet; the second too leaves none.
+        assert!(!near_miss(1, 2));
+        assert!(near_miss(0, 2));
+        assert!(near_miss(1, 3));
+        assert!(!near_miss(2, 3));
     }
 
     #[test]

@@ -1034,10 +1034,33 @@ fn texture_threads() -> usize {
 /// ([`Hosted::texture`]), and the title leaves the memory a view names as
 /// it is until a release marks it; the drain sends the copies in event
 /// order.
+/// What a texture thread is handed: an upload to read, or a texture to make
+/// ahead of its first copy ([`make_ahead`]).
+enum Work {
+    Read(Arc<Late>),
+    Make(Arc<Hosted>),
+}
+
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
+    send_work(Work::Read(late.clone()));
+}
+
+/// `LARP_TEX_AHEAD`: `hosted`, a mip handle's texture just described
+/// (`crate::mips`), is made by a texture thread, not by the submission
+/// whose drain copies its first levels into it (`Host::mips_send`): those
+/// were 100 to 240 textures a frame on the submitting thread. One the drain
+/// reaches first it makes itself, as before (or waits for the thread that
+/// is making it).
+pub(crate) fn make_ahead(hosted: &Arc<Hosted>) {
+    if crate::texreuse::ahead() {
+        send_work(Work::Make(hosted.clone()));
+    }
+}
+
+fn send_work(work: Work) {
+    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Work>>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
+        let (send, receive) = std::sync::mpsc::channel::<Work>();
         let receive = Arc::new(Mutex::new(receive));
         let threads = texture_threads();
         let mut started = 0;
@@ -1049,8 +1072,16 @@ fn send_late(late: &Arc<Late>) {
                     // The lock is held while this thread waits for the next
                     // upload, and let go before it reads it.
                     let next = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    let Ok(late) = next else { break };
-                    read_late(&late, false);
+                    match next {
+                        Ok(Work::Read(late)) => read_late(&late, false),
+                        Ok(Work::Make(hosted)) => {
+                            // (Let go at once where the handle left first.)
+                            if Arc::strong_count(&hosted) > 1 {
+                                let _ = hosted.texture(Maker::Thread);
+                            }
+                        }
+                        Err(_) => break,
+                    }
                 }
             };
             let name = if i == 0 { "larp-textures".to_owned() } else { format!("larp-textures-{i}") };
@@ -1069,7 +1100,7 @@ fn send_late(late: &Arc<Late>) {
         Some(Mutex::new(send))
     });
     if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(work);
     }
 }
 

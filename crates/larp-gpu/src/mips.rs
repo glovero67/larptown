@@ -575,7 +575,13 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     };
     let (hosted, found, found_hashes) = match found {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
-        None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
+        None => {
+            let hosted = shape.as_deref().and_then(Hosted::for_handle);
+            if let Some(hosted) = &hosted {
+                crate::texevents::make_ahead(hosted);
+            }
+            (hosted, false, None)
+        }
     };
     if shape.is_none() {
         premise(PLACE, || {
@@ -1937,6 +1943,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
+    if let Some(hosted) = &hosted {
+        crate::texevents::make_ahead(hosted);
+    }
     let texture = l.texture;
     let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
         &[]

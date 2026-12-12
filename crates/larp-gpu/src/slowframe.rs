@@ -246,33 +246,57 @@ pub(crate) enum Made {
     /// had not reached them. The time includes waits for a read a thread
     /// was in; the bytes are 0.
     DrainRead,
+    /// Waits of a take for a heap of ours another thread was making
+    /// (`crate::heaps`, `LARP_HEAP_KEEP`), instead of making one more.
+    HeapWait,
 }
 
-const MADES: usize = 9;
-const MADE_KEYS: [&str; MADES] = ["heap", "pcheap", "commit", "placed", "map", "tex", "texsub", "texreuse", "texdrain"];
+const MADES: usize = 10;
+const MADE_KEYS: [&str; MADES] =
+    ["heap", "pcheap", "commit", "placed", "map", "tex", "texsub", "texreuse", "texdrain", "heapwait"];
 
 /// Per [`Made`] since the last frame: calls, nanoseconds, bytes.
 static MADE_SUM: [[AtomicU64; 3]; MADES] = [const { [const { AtomicU64::new(0) }; 3] }; MADES];
 /// The longest of those calls since the last frame.
 static MADE_MAX: AtomicU64 = AtomicU64::new(0);
+/// What the longest was and where it was asked for (the caller of the
+/// layer's function that made it, where that function passes its caller
+/// on), for `mk_max_at`.
+static MADE_MAX_AT: Mutex<Option<(Made, &'static std::panic::Location<'static>)>> = Mutex::new(None);
 
 /// `what` of `bytes` took `spent`.
+#[track_caller]
 pub(crate) fn made(what: Made, bytes: u64, spent: Duration) {
     made_many(what, 1, bytes, spent);
 }
 
 /// `n` of `what`, of `bytes` in all, took `spent` together.
+#[track_caller]
 pub(crate) fn made_many(what: Made, n: u64, bytes: u64, spent: Duration) {
     let ns = spent.as_nanos() as u64;
     let sum = &MADE_SUM[what as usize];
     sum[0].fetch_add(n, Relaxed);
     sum[1].fetch_add(ns, Relaxed);
     sum[2].fetch_add(bytes, Relaxed);
-    MADE_MAX.fetch_max(ns, Relaxed);
+    if MADE_MAX.fetch_max(ns, Relaxed) < ns {
+        *MADE_MAX_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some((what, std::panic::Location::caller()));
+    }
+}
+
+/// `mk_max_at`'s value: the longest creation's key and site, `-` for none.
+fn max_at(at: Option<(Made, &std::panic::Location)>) -> String {
+    match at {
+        Some((what, at)) => {
+            let file = at.file().rsplit(['/', '\\']).next().unwrap_or("?");
+            format!("{}@{file}:{}", MADE_KEYS[what as usize], at.line())
+        }
+        None => "-".into(),
+    }
 }
 
 /// `f`, a call that makes `what` of `bytes`, timed for the line when slow
 /// frames are on.
+#[track_caller]
 pub(crate) fn timed<R>(what: Made, bytes: u64, f: impl FnOnce() -> R) -> R {
     if !on() {
         return f();
@@ -440,6 +464,8 @@ struct Frame {
     /// What was made ([`Made`]: calls, nanoseconds, bytes), the longest.
     made: [[u64; 3]; MADES],
     made_max: u64,
+    /// The longest's key and site ([`max_at`]).
+    made_max_at: String,
     exec_faults: u64,
     /// The card's memory at the frame's end (`Host::video_memory`).
     vram: Option<[u64; 4]>,
@@ -501,7 +527,7 @@ fn line(f: &Frame) -> String {
     for (key, &[n, ns, bytes]) in MADE_KEYS.iter().zip(&f.made) {
         let _ = write!(s, " mk_{key}_n={n} mk_{key}_ms={:.1} mk_{key}_mb={}", ms(ns), bytes >> 20);
     }
-    let _ = write!(s, " mk_max={:.1} | exec_faults={}", ms(f.made_max), f.exec_faults);
+    let _ = write!(s, " mk_max={:.1} mk_max_at={} | exec_faults={}", ms(f.made_max), f.made_max_at, f.exec_faults);
     let [budget, used, _, shared] = f.vram.unwrap_or_default();
     let _ = write!(s, " vram_used={} vram_budget={} shared_used={}", used >> 20, budget >> 20, shared >> 20);
     let [evicted, out, into] = f.paging.unwrap_or_default();
@@ -524,6 +550,7 @@ pub(crate) fn presented(now: Instant) {
     let submits = SUBMITS.each_ref().map(|c| c.swap(0, Relaxed));
     let made = MADE_SUM.each_ref().map(|sum| sum.each_ref().map(|c| c.swap(0, Relaxed)));
     let made_max = MADE_MAX.swap(0, Relaxed);
+    let made_max_at = max_at(MADE_MAX_AT.lock().unwrap_or_else(|e| e.into_inner()).take());
     let exec_faults = EXEC_FAULTS.swap(0, Relaxed);
     let (thread_cycles, process_cycles, faults, drawn, paging) =
         (thread_cycles(), process_cycles(), page_faults(), crate::draw::drawn(), paging());
@@ -583,6 +610,7 @@ pub(crate) fn presented(now: Instant) {
         submits,
         made,
         made_max,
+        made_max_at,
         exec_faults,
         vram: crate::host::host_if_initialized().and_then(|h| h.video_memory()),
         paging: paged,
@@ -717,6 +745,7 @@ mod tests {
                 made
             },
             made_max: 40_000_000,
+            made_max_at: max_at(Some((Made::PcHeap, std::panic::Location::caller()))),
             exec_faults: 576_975,
             vram: Some([13_769 << 20, 13_594 << 20, 16_000 << 20, 1_137 << 20]),
             paging: None,
@@ -737,11 +766,15 @@ mod tests {
         assert!(said.contains(" mk_map_n=5 mk_map_ms=0.1 mk_map_mb=0 "), "{said}");
         assert!(said.contains(" mk_texsub_n=700 mk_texsub_ms=21.0 mk_texsub_mb=0 "), "{said}");
         assert!(said.contains(" mk_texreuse_n=1800 mk_texreuse_ms=0.9 mk_texreuse_mb=90 "), "{said}");
-        assert!(said.contains(" mk_texdrain_n=0 mk_texdrain_ms=0.0 mk_texdrain_mb=0 mk_max="), "{said}");
+        assert!(said.contains(" mk_texdrain_n=0 mk_texdrain_ms=0.0 mk_texdrain_mb=0 mk_heapwait_n=0 "), "{said}");
+        assert!(said.contains(" mk_heapwait_mb=0 mk_max="), "{said}");
+        // The longest creation's key and the file and line it was asked at.
+        assert!(said.contains(" mk_max=40.0 mk_max_at=pcheap@slowframe.rs:"), "{said}");
         assert!(said.ends_with(
-            " mk_max=40.0 | exec_faults=576975 vram_used=13594 vram_budget=13769 shared_used=1137 \
+            " | exec_faults=576975 vram_used=13594 vram_budget=13769 shared_used=1137 \
              vm_evict_mb=0 vm_out_mb=0 vm_in_mb=0"
         ), "{said}");
+        assert_eq!(max_at(None), "-");
         assert!(!said.contains("present_n="), "{said}");
         assert!(!said.contains('\n'));
         // Each key once: a tally reads a field by its name.

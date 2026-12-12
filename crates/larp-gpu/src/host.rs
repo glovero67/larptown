@@ -18573,6 +18573,7 @@ impl Host {
     /// the bus: the CPU should write it and not read it) and shaders read,
     /// if the host has such heaps (`GPUUploadHeapSupported`; a large BAR).
     /// Starts in the common state. Counted in `pool` (`crate::hostmem`).
+    #[track_caller]
     pub(crate) fn card_mapped_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         self.card_mapped_buffer_as(pool, size, false)
     }
@@ -18582,6 +18583,16 @@ impl Host {
     /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LARP_CVV=1`) on
     /// discrete NVIDIA cards whose BAR1 exceeds 256 MiB (e.g. RTX 20 Turing
     /// with expanded BAR1 or Windows 10 / pre-24H2 RTX 30/40/50 with ReBAR).
+    ///
+    /// `LARP_MAPPED_PLACED=1` (off by default), with `GPU_UPLOAD`: a piece of
+    /// a heap of ours (`crate::heaps`, made ahead with `LARP_HEAP_KEEP=1`)
+    /// where it fits one, zeroed by the CPU through its mapping, so zeroed
+    /// as a committed one is; its piece is given back once no submission
+    /// running at its release may use it. A committed one is a kernel
+    /// allocation in the card's memory: the buffer objects and windows the
+    /// title made came 200 to 320 in a frame at about 0.4 ms each, on the
+    /// title's thread.
+    #[track_caller]
     pub(crate) fn card_mapped_buffer_as(
         &self,
         pool: Pool,
@@ -18637,6 +18648,32 @@ impl Host {
                 None
             }
         }))?;
+        static PLACED: OnceLock<bool> = OnceLock::new();
+        if matches!(kind, Kind::GpuUpload)
+            && *PLACED.get_or_init(|| larp_core::switch::on("LARP_MAPPED_PLACED"))
+            && let Some(buffer) = crate::heaps::buffer_given_back_later(
+                &self.device,
+                crate::heaps::Kind::Mapped,
+                pool,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+            )
+        {
+            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: a live buffer in memory the CPU maps, mapped whole; the
+            // piece is ours until the host destroys the buffer, which no
+            // submission uses yet, and `size` bytes long at least.
+            unsafe {
+                if crate::slowframe::timed(crate::slowframe::Made::Map, 0, || buffer.Map(0, None, Some(&mut data))).is_ok()
+                    && !data.is_null()
+                {
+                    std::ptr::write_bytes(data.cast::<u8>(), 0, size.max(1) as usize);
+                    note_buffer("mapped in the card's memory", &buffer, size);
+                    return Some((buffer, data.cast()));
+                }
+            }
+        }
         let reported_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
