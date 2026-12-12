@@ -3696,6 +3696,10 @@ pub(crate) struct HostList {
     /// `LARP_ARGS_CHECK`: the ring of the list's record checks and what
     /// they checked (`crate::argscheck`).
     args_checks: Mutex<crate::argscheck::OnList>,
+    /// With device-removed data on: each indirect execution's note (its
+    /// place among `notes`) with the title addresses of its records, their
+    /// bytes, and its count (`HostList::note_indirect`).
+    indirect_notes: Mutex<Vec<(u32, u64, u64, Option<u64>)>>,
     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
     pix_depth: std::sync::atomic::AtomicU32,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
@@ -8242,6 +8246,7 @@ impl Host {
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
                 args_checks: Mutex::default(),
+                indirect_notes: Mutex::default(),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
@@ -12149,6 +12154,20 @@ impl Host {
                     });
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
+                        text.push_str(&op_histogram(history));
+                        // An indirect execution stopped: what the title's
+                        // memory holds at its records and count now.
+                        let stuck = done as usize;
+                        if history[stuck] == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT
+                            && let Some(r) = run
+                            && history[stuck - 1] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER
+                        {
+                            let note = history[..stuck - 1]
+                                .iter()
+                                .filter(|op| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+                                .count();
+                            text.push_str(&r.indirect_bytes(note as u32));
+                        }
                     } else if let Some(r) = run {
                         let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
@@ -12511,6 +12530,9 @@ impl HostList {
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if crate::argscheck::on() {
             self.args_checks.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dred_on() {
+            self.indirect_notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.pix_depth.store(0, Ordering::Relaxed);
         {
@@ -12986,6 +13008,51 @@ impl HostList {
         if dred_on() {
             self.marker(what(), None);
         }
+    }
+
+    /// With device-removed data on, just before the note of an indirect
+    /// execution: the title addresses of its records (`bytes` of them) and
+    /// of its count, for the removal report's dump of what the title's
+    /// memory holds there ([`HostList::indirect_bytes`]).
+    pub(crate) fn note_indirect(&self, args: u64, bytes: u64, count: Option<u64>) {
+        if !dred_on() {
+            return;
+        }
+        let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
+        self.indirect_notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((at, args, bytes, count));
+    }
+
+    /// For the removal report: what the title's memory holds now at the
+    /// records and count of the indirect execution whose note is the
+    /// `note`-th ([`HostList::note_indirect`]), read through the kernel (a
+    /// range no longer there is said, not read).
+    fn indirect_bytes(&self, note: u32) -> String {
+        let notes = self.indirect_notes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&(_, args, bytes, count)) = notes.iter().find(|n| n.0 == note) else {
+            return String::new();
+        };
+        let mut text = String::new();
+        let len = bytes.min(256) as usize;
+        match title_bytes(args, len) {
+            Some(b) => text.push_str(&format!(
+                "; the title's memory now at its records {args:#x} (the first {len} of {bytes} bytes, as words): {}",
+                words_text(&b)
+            )),
+            None => text.push_str(&format!("; its records {args:#x}: not readable")),
+        }
+        if let Some(at) = count {
+            match title_bytes(at, 4) {
+                Some(b) => text.push_str(&format!(
+                    "; its count at {at:#x}: {}",
+                    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                )),
+                None => text.push_str(&format!("; its count at {at:#x}: not readable")),
+            }
+        }
+        text
     }
 
     /// A marker command with `what` as its text, and the text kept in the
@@ -19165,7 +19232,10 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
 /// device-removed data on).
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    // Legacy and enhanced barriers (`crate::barriers` records the latter).
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -19190,6 +19260,91 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+/// How often each op is in a list's breadcrumb history, by op: `op x count`.
+fn op_histogram(history: &[D3D12_AUTO_BREADCRUMB_OP]) -> String {
+    let mut counts = std::collections::BTreeMap::new();
+    for op in history {
+        *counts.entry(op.0).or_insert(0u32) += 1;
+    }
+    let parts: Vec<String> = counts.iter().map(|(op, n)| format!("{op}x{n}")).collect();
+    format!("; its ops (op x count) {}", parts.join(" "))
+}
+
+/// The bytes of our own process's memory at `at` (the title's addresses
+/// are CPU addresses), read through the kernel: `None` if a page of them
+/// is not there or not readable.
+fn title_bytes(at: u64, len: usize) -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut bytes = vec![0u8; len];
+    let mut done = 0;
+    // SAFETY: the destination is ours, `len` bytes; the kernel checks the
+    // source.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), at as usize as *const _, bytes.as_mut_ptr().cast(), len, &mut done)
+    };
+    (ok != 0 && done == len).then_some(bytes)
+}
+
+/// `bytes` as little-endian words in hex, a space between.
+fn words_text(bytes: &[u8]) -> String {
+    bytes
+        .chunks(4)
+        .map(|w| {
+            let mut b = [0u8; 4];
+            b[..w.len()].copy_from_slice(w);
+            format!("{:08x}", u32::from_le_bytes(b))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod dred_report_tests {
+    use super::*;
+
+    const MARKER: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+    const EI: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
+
+    #[test]
+    fn enhanced_barriers_bound_the_window() {
+        let history = [
+            D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST,
+            EI,
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,
+            MARKER,
+            EI,
+            MARKER,
+            EI,
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,
+            EI,
+        ];
+        let markers = [(3, "a".to_owned()), (5, "b".to_owned())];
+        let text = in_flight(&history, &markers, 6);
+        assert!(text.starts_with(", commands 3..7 between its barriers:"), "{text}");
+        assert!(text.contains("; command 4 (op 5): a; command 6 (op 5): b"), "{text}");
+        // Legacy barriers still count.
+        let legacy = [EI, D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, EI, EI];
+        assert!(in_flight(&legacy, &[], 3).starts_with(", commands 2..4 "));
+    }
+
+    #[test]
+    fn histogram_counts_ops_in_order() {
+        let history = [MARKER, EI, MARKER, EI, D3D12_AUTO_BREADCRUMB_OP_BARRIER];
+        assert_eq!(op_histogram(&history), "; its ops (op x count) 0x2 5x2 45x1");
+    }
+
+    #[test]
+    fn title_bytes_reads_ours_and_refuses_what_is_not_there() {
+        let words = [1u32, 0xffff_ffff, 6];
+        let at = words.as_ptr() as u64;
+        let b = title_bytes(at, 12).expect("our own memory");
+        assert_eq!(words_text(&b), "00000001 ffffffff 00000006");
+        assert_eq!(title_bytes(8, 4), None);
+        assert_eq!(words_text(&[1, 2, 3, 4, 5]), "04030201 00000005");
+    }
 }
 
 pub(crate) fn transition(
@@ -20349,6 +20504,7 @@ pub(crate) mod pix_test_support {
             zones: crate::cardzones::OnList::default(),
             notes: Mutex::default(),
             args_checks: Mutex::default(),
+            indirect_notes: Mutex::default(),
             pix_depth: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
             stamps: OnceLock::new(),

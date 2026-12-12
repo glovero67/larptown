@@ -7255,12 +7255,32 @@ impl State {
             why("prepare failed");
             return false;
         }
+        // With device-removed data on: the execution's layout and where it
+        // reads (title and host addresses), for the report of a list
+        // stopped at it, which also dumps the title's bytes there
+        // (`HostList::note_indirect`).
+        let detail = || {
+            // SAFETY: live buffers.
+            let host_args = unsafe { bounded.GetGPUVirtualAddress() } + at;
+            let counted = match &counter {
+                // SAFETY: as above.
+                Some((s, c)) => format!("count {c:#x} (host {:#x})", unsafe { s.buffer.GetGPUVirtualAddress() } + s.offset(*c)),
+                None => "no count".to_owned(),
+            };
+            format!("kind {kind} max {max} stride {stride} args {arguments:#x} (host {host_args:#x}) {counted}")
+        };
+        list.note_indirect(arguments, len, count);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
-            self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
+            let what = if crate::host::dred_on() {
+                format!("indirect {}", detail())
+            } else {
+                format!("indirect kind {kind} max {max} at {arguments:#x}")
+            };
+            self.op_text(what, kind == DISPATCH)
         });
         #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("indirect"));
+        list.note_program(|| format!("{} {}", self.program_text("indirect"), detail()));
         #[cfg(feature = "diagnostics")]
         self.draw_bytes(
             list,
