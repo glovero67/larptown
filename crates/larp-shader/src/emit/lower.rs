@@ -4675,6 +4675,27 @@ pub fn list_first_lane() -> bool {
 thread_local! {
     /// For tests on this thread: [`list_first_lane`], whatever `LARP_LIST_FIRST_LANE` says.
     pub(super) static TEST_LIST_FIRST_LANE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`list_hoist`], whatever `LARP_LIST_HOIST` says.
+    pub(crate) static TEST_LIST_HOIST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the clean-up moves a first-lane read of a heap index that blocks apart each make
+/// the same way above them, once (`bitcode::opt` `hoist_first_lane_twins`): fewer reads and
+/// loads of list words in pixel programs on AMD, but their values live longer (more vector
+/// registers). Off by default; `LARP_LIST_HOIST=1` (or `on`). Read by every translation, so
+/// it is one of [`crate::SWITCHES`] (the shader cache keeps the two kinds apart).
+pub fn list_hoist() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LIST_HOIST.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_LIST_HOIST").is_ok_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on")
+        })
+    })
 }
 
 #[cfg(test)]

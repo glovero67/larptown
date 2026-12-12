@@ -490,6 +490,9 @@ impl Module {
                     changed |= self.factor_select_i1();
                 }
                 changed |= self.merge(passes, effects);
+                if passes & REUSE != 0 && crate::emit::lower::list_hoist() {
+                    changed |= self.hoist_first_lane_twins();
+                }
                 if passes & LOADS != 0 && crate::emit::lower::raw_load_coalesce() {
                     changed |= self.coalesce_raw_loads(effects);
                 }
@@ -1803,6 +1806,183 @@ impl Module {
             }
         }
         marks
+    }
+
+    /// [`REUSE`] for the first-lane reads of [`Self::heap_first_lanes`] that blocks apart (none
+    /// above another) each make of one value computed the same way, as a list word each
+    /// loads again from the host's lists: moves one of them to the end of the nearest block
+    /// above them all, with what it is computed from that is not done there yet (integer
+    /// arithmetic, compares and selects, reads of the host's own tables, other such reads)
+    /// and its clamps (`UMin` with a constant); the merge then reuses them in each block.
+    /// The index is wave-uniform and the host's tables are never written, so the value is
+    /// the same there; their reads are in bounds wherever they stand. Only with
+    /// `LARP_LIST_HOIST` (`crate::emit::lower::list_hoist`). Returns whether
+    /// anything moved.
+    fn hoist_first_lane_twins(&mut self) -> bool {
+        let marks = self.heap_first_lanes();
+        if !marks.iter().any(|&m| m) {
+            return false;
+        }
+        let n = self.insts.len();
+        let tree = self.dominator_tree();
+        let nb = self.blocks.len();
+        let mut idom = vec![0usize; nb];
+        let mut depth = vec![0u32; nb];
+        for &b in &tree.order {
+            for &c in &tree.children[b] {
+                idom[c] = b;
+                depth[c] = depth[b] + 1;
+            }
+        }
+        let mut block_of = vec![usize::MAX; n];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                block_of[i as usize] = b;
+            }
+        }
+        let above = |a: usize, mut b: usize| {
+            while depth[b] > depth[a] {
+                b = idom[b];
+            }
+            a == b
+        };
+        let nearest = |mut a: usize, mut b: usize| {
+            while a != b {
+                if depth[a] >= depth[b] {
+                    a = idom[a];
+                } else {
+                    b = idom[b];
+                }
+            }
+            a
+        };
+        let ff = self.fixed_funcs();
+        let movable = |m: &Self, i: u32| {
+            let inst = &m.insts[i as usize];
+            let int = matches!(m.types[inst.ty.0 as usize], TypeDef::Int(_));
+            match &inst.op {
+                Op::Bin(op, ..) => int && !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem),
+                Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::Bitcast, _) => true,
+                Op::Extract(..) => true,
+                Op::Cmp(p, ..) => (pred::EQ..=pred::SLE).contains(p),
+                Op::Select(..) => int,
+                Op::Call(f, _) => {
+                    marks[i as usize]
+                        || m.funcs[*f as usize].name == "dx.op.binary.i32"
+                        || m.fixed_read(i, false, &ff)
+                }
+                _ => false,
+            }
+        };
+        // A key of how each value is computed: equal for the same computation of the same
+        // leaves (values that are not moved, constants), whatever block it is in. (Two
+        // values of one key that differ only lose the reuse: either may be moved.)
+        fn key_of(
+            m: &Module,
+            v: V,
+            keys: &mut Vec<Option<u64>>,
+            block_of: &[usize],
+            movable: &dyn Fn(&Module, u32) -> bool,
+            depth: u32,
+        ) -> u64 {
+            let mut h = FxHasher::default();
+            let V::Inst(i) = v else {
+                h.add(0);
+                v.hash(&mut h);
+                return h.finish();
+            };
+            if let Some(k) = keys[i as usize] {
+                return k;
+            }
+            if depth == 0 || block_of[i as usize] == usize::MAX || !movable(m, i) {
+                h.add(0);
+                v.hash(&mut h);
+                return h.finish();
+            }
+            let inst = &m.insts[i as usize];
+            h.add(1);
+            h.add(u64::from(inst.ty.0));
+            match &inst.op {
+                Op::Bin(op, ..) => h.add(u64::from(*op as u8)),
+                Op::Cast(op, _) => h.add(u64::from(*op as u8) | 0x100),
+                Op::Cmp(p, ..) => h.add(u64::from(*p) | 0x200),
+                Op::Select(..) => h.add(0x300),
+                Op::Extract(_, k) => h.add(u64::from(*k) | 0x400),
+                Op::Call(f, _) => h.add(u64::from(*f) | 0x1_0000_0000),
+                _ => {}
+            }
+            let mut operands = Vec::new();
+            for_each_operand(&inst.op, |o| operands.push(o));
+            for o in operands {
+                h.add(key_of(m, o, keys, block_of, movable, depth - 1));
+            }
+            let k = h.finish();
+            keys[i as usize] = Some(k);
+            k
+        }
+        let mut keys: Vec<Option<u64>> = vec![None; n];
+        let mut groups: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
+        // The clamps of each read.
+        let mut clamps: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                if marks[i as usize] {
+                    let k = key_of(self, V::Inst(i), &mut keys, &block_of, &movable, 32);
+                    groups.entry(k).or_default().push(i);
+                }
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && let Some((V::Inst(a), k)) = self.umin_args(*f, args)
+                    && marks[a as usize]
+                    && matches!(k, V::Const(_))
+                {
+                    clamps.entry(a).or_default().push(i);
+                }
+            }
+        }
+        let mut groups: Vec<Vec<u32>> = groups.into_values().filter(|g| g.len() > 1).collect();
+        groups.sort_unstable();
+        let mut any = false;
+        for group in groups {
+            let first = group[0];
+            let to = group[1..]
+                .iter()
+                .fold(block_of[first as usize], |to, &i| nearest(to, block_of[i as usize]));
+            if block_of[first as usize] == to {
+                continue;
+            }
+            // What the read takes that is not done by the end of `to`, each before its uses.
+            let mut order = Vec::new();
+            let mut seen = vec![first];
+            let mut stack = vec![(first, false)];
+            while let Some((i, done)) = stack.pop() {
+                if done {
+                    order.push(i);
+                    continue;
+                }
+                stack.push((i, true));
+                for_each_operand(&self.insts[i as usize].op, |o| {
+                    if let V::Inst(j) = o {
+                        let b = block_of[j as usize];
+                        if b != usize::MAX && !above(b, to) && !seen.contains(&j) {
+                            seen.push(j);
+                            stack.push((j, false));
+                        }
+                    }
+                });
+            }
+            if order.iter().any(|&i| !movable(self, i)) {
+                continue;
+            }
+            order.extend(clamps.get(&first).into_iter().flatten().copied());
+            for &i in &order {
+                let b = block_of[i as usize];
+                self.blocks[b].body.retain(|&x| x != i);
+                self.blocks[to].body.push(i);
+                block_of[i as usize] = to;
+            }
+            any = true;
+        }
+        any
     }
 
     /// Per instruction: how the handles `createHandleFromHeap` makes with it as their index
@@ -5599,6 +5779,86 @@ mod tests {
         let (h0, h1, reads) = first_lane_handles(false, true);
         assert_ne!(h0, h1);
         assert_eq!(reads, 2);
+    }
+
+    /// Two blocks apart (the two sides of a branch) each compute one index the same way from
+    /// a value of the entry, read it from the first lane, clamp it and make a uniform heap
+    /// handle; after [`REUSE`] and [`FOLD`]: the number of first-lane reads and of clamps
+    /// left. `other_use`: the second side's read is also stored; `hoist`: `LARP_LIST_HOIST`.
+    fn first_lane_twins(other_use: bool, hoist: bool) -> (usize, usize) {
+        let mut m = Module::default();
+        let (i32t, void) = (m.int(32), m.void());
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+        let wave_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(wave_ty);
+        let first = m.function("dx.op.waveReadLaneFirst.i32", wave_ty, Some(Attr::ReadOnly), false);
+        let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(bin_ty);
+        let umin = m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+        let bool_t = m.int(1);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, bool_t, bool_t]);
+        m.ptr(heap_ty);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t, i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+        let (b0, b1, b2, b3) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (k95, k0, k1, k5, k40, k118, k218, null) = (
+            m.i32(95),
+            m.i32(0),
+            m.i32(1),
+            m.i32(5),
+            m.i32(40),
+            m.i32(118),
+            m.i32(218),
+            m.i32(999_999),
+        );
+        let no = m.bool(false);
+        let lane = m.call(b0, tid, vec![k95, k0]);
+        let c = m.cmp(b0, pred::EQ, lane, k0);
+        m.terminate(b0, Term::CondBr(c, b1, b2));
+        for (b, other) in [(b1, false), (b2, other_use)] {
+            let word = m.bin(b, Bin::LShr, lane, k1);
+            let index = m.bin(b, Bin::Add, word, k5);
+            let read = m.call(b, first, vec![k118, index]);
+            let clamped = m.call(b, umin, vec![k40, read, null]);
+            let h = m.call(b, heap, vec![k218, clamped, no, no]);
+            let stored = if other { read } else { k0 };
+            m.call(b, sink, vec![k1, h, stored]);
+            m.terminate(b, Term::Br(b3));
+        }
+        m.terminate(b3, Term::Ret);
+        crate::emit::lower::TEST_LIST_HOIST.set(Some(hoist));
+        m.optimise(REUSE | FOLD);
+        crate::emit::lower::TEST_LIST_HOIST.set(None);
+        let count = |name: &str| {
+            m.blocks
+                .iter()
+                .flat_map(|blk| &blk.body)
+                .filter(|&&i| {
+                    matches!(&m.insts[i as usize].op, Op::Call(f, args)
+                        if m.funcs[*f as usize].name == name
+                            && (name != "dx.op.binary.i32" || args[2] == null))
+                })
+                .count()
+        };
+        (count("dx.op.waveReadLaneFirst.i32"), count("dx.op.binary.i32"))
+    }
+
+    #[test]
+    fn first_lane_heap_index_reads_of_blocks_apart_move_above_them_once() {
+        // Both sides' index, read and clamp move to the entry, once.
+        assert_eq!(first_lane_twins(false, true), (1, 1));
+        // Not without `LARP_LIST_HOIST`.
+        assert_eq!(first_lane_twins(false, false), (2, 2));
+        // A read the program takes for something else stays on its side (and so does the
+        // other side's: there is no second of its kind to share it with).
+        assert_eq!(first_lane_twins(true, true), (2, 2));
     }
 
     #[test]
