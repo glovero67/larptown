@@ -4269,6 +4269,12 @@ fn record_twin_copy(
     }
 }
 
+/// The words of a list's indirect-work budget in use: 10, and 12 with
+/// `LARP_DRAW_CLAMP` (its clamp's words 10 and 11, `crate::indirect`).
+fn budget_words() -> usize {
+    if crate::argscheck::clamp_on() { 12 } else { 10 }
+}
+
 /// Whether device-removed data is on (`LARP_D3D12_DRED`, in every
 /// build): the runtime keeps each list's commands by kind and how far the
 /// card came in it, and names what a faulting address lies in. A diagnostics
@@ -13726,7 +13732,13 @@ impl HostList {
                     asked[1].fetch_max(u64::from(words.add(8).read_volatile()), Ordering::Relaxed);
                     asked[2].fetch_max(u64::from(words.add(9).read_volatile()), Ordering::Relaxed);
                 }
-                for k in 0..10 {
+                // Words 10 and 11, with `LARP_DRAW_CLAMP`: the records its
+                // clamp changed, and the tag of a program it changed.
+                let words_used = budget_words();
+                if words_used > 10 {
+                    crate::argscheck::clamp_landed(words.add(10).read_volatile(), words.add(11).read_volatile());
+                }
+                for k in 0..words_used {
                     words.add(k).write_volatile(0);
                 }
             })));
@@ -13759,10 +13771,11 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+        let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
+        let zeros = &zeros[..budget_words()];
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -13801,7 +13814,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
+            self.list.CopyBufferRegion(mapped, 0, card, 0, 4 * budget_words() as u64);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,

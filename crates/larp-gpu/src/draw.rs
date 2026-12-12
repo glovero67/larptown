@@ -7197,9 +7197,25 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            // `LARP_DRAW_CLAMP`: a listed program's draw records clamped
+            // into the scratch buffer, the title's count buffer kept (as
+            // made if the clamp cannot take them).
+            let guarded = (kind != DISPATCH && crate::argscheck::clamps(p))
+                .then(|| {
+                    crate::indirect::bound_records(
+                        list,
+                        (&args.buffer, offset),
+                        (kind, stride, max),
+                        counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+                        crate::argscheck::clamp_tag(p),
+                    )
+                })
+                .flatten();
+            let unclamped = parts.is_none() && guarded.is_none();
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+            } else if guarded.is_some() {
+                guarded
             } else {
                 Some((args.buffer.clone(), offset))
             };

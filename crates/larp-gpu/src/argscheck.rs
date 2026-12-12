@@ -13,6 +13,15 @@
 //! over `LARP_ARGS_CHECK_PRIMS`, 2^26 by default; a count over `max`), at
 //! most [`WARNS_A_MINUTE`] lines a minute, and once a minute an INFO line
 //! of the largest values seen per program.
+//!
+//! `LARP_DRAW_CLAMP=<hash,hash,... | all>` changes what runs: a listed
+//! program's draw and mesh records are clamped on the card into the list's
+//! scratch buffer before they run (`crate::indirect::bound_records`):
+//! instances at most `LARP_DRAW_CLAMP_INST` (262,144 by default), an
+//! all-ones instance count or a vertex count of 2^23 or more runs empty,
+//! vertices times instances at most 2^26, records past the count up to
+//! `max` zeroed, and the list's budget. The records changed are an INFO
+//! line ([`clamp_landed`]).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -127,6 +136,92 @@ pub(crate) fn checks(p: &HostPipeline) -> bool {
 /// Whether `LARP_ARGS_CHECK` is on at all.
 pub(crate) fn on() -> bool {
     config().programs.on()
+}
+
+/// `LARP_DRAW_CLAMP=<hash,hash,... | all>`: the programs whose indirect
+/// draw and mesh records are clamped on the card before they run
+/// (`crate::indirect::bound_records`), and `LARP_DRAW_CLAMP_INST`, the
+/// most instances a record keeps (262,144 by default).
+struct Clamp {
+    programs: Programs,
+    instances: u32,
+}
+
+fn clamp_config() -> &'static Clamp {
+    static CLAMP: OnceLock<Clamp> = OnceLock::new();
+    CLAMP.get_or_init(|| {
+        let var = |name: &str| std::env::var(name).ok();
+        let programs = Programs::parse(var("LARP_DRAW_CLAMP").as_deref());
+        let instances = number(var("LARP_DRAW_CLAMP_INST").as_deref(), 1 << 18).clamp(1, u64::from(u32::MAX - 1)) as u32;
+        if programs.on() {
+            tracing::info!(
+                programs = ?programs,
+                instances,
+                "LARP_DRAW_CLAMP: indirect draw records of these programs are clamped on the card before they run"
+            );
+        }
+        Clamp { programs, instances }
+    })
+}
+
+/// Whether `LARP_DRAW_CLAMP` names the program of `p`.
+pub(crate) fn clamps(p: &HostPipeline) -> bool {
+    let c = clamp_config();
+    c.programs.on() && c.programs.named(p)
+}
+
+/// Whether `LARP_DRAW_CLAMP` is on at all.
+pub(crate) fn clamp_on() -> bool {
+    clamp_config().programs.on()
+}
+
+/// The most instances a clamped record keeps.
+pub(crate) fn clamp_instances() -> u32 {
+    clamp_config().instances
+}
+
+/// A program's tag for the clamp's budget word 11: the first four digits of
+/// its first stage's hash. The program is kept by tag for the report.
+pub(crate) fn clamp_tag(p: &HostPipeline) -> u32 {
+    let tag = tag_of(p.stages.first().map_or("", |s| s.shader.hash.as_str()));
+    let mut tags = TAGS.lock().unwrap_or_else(|e| e.into_inner());
+    tags.get_or_insert_with(HashMap::new).entry(tag).or_insert_with(|| p.name.clone());
+    tag
+}
+
+/// The first four hex digits of `hash`, as a number (0 if they are not).
+pub(crate) fn tag_of(hash: &str) -> u32 {
+    hash.get(..4).and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(0)
+}
+
+static TAGS: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
+
+/// Records the clamp changed since the start, and the reports of them.
+static CLAMPED: AtomicU64 = AtomicU64::new(0);
+static CLAMP_LINES: Mutex<RateLimit> = Mutex::new(RateLimit::new(WARNS_A_MINUTE, Duration::from_secs(60)));
+
+/// A list's run of the clamp changed `changed` records (budget word 10),
+/// one of them of the program tagged `tag` (word 11): an INFO line, at most
+/// [`WARNS_A_MINUTE`] a minute.
+pub(crate) fn clamp_landed(changed: u32, tag: u32) {
+    if changed == 0 {
+        return;
+    }
+    let total = CLAMPED.fetch_add(u64::from(changed), Ordering::Relaxed) + u64::from(changed);
+    let Some(held) = CLAMP_LINES.lock().unwrap_or_else(|e| e.into_inner()).allow(Instant::now()) else {
+        return;
+    };
+    let program = TAGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|t| t.get(&tag).cloned())
+        .unwrap_or_else(|| "?".to_owned());
+    tracing::info!(
+        "draw clamp: {changed} records changed in one list (one of program tag {tag:04x} {program}); {total} since the \
+         start{}",
+        if held > 0 { format!(" ({held} lines held back before this one)") } else { String::new() },
+    );
 }
 
 /// Words of one entry of the ring (`crate::indirect::CHECK_SOURCE`).
@@ -476,6 +571,14 @@ mod tests {
             m,
             Most { executions: 2, vertices: 6, instances: 900, product: 3600, count: 3, max: 64, all_ones: 2, over: 1 }
         );
+    }
+
+    #[test]
+    fn tags_are_the_first_four_digits() {
+        assert_eq!(tag_of("b3ba0ef9ee352720"), 0xb3ba);
+        assert_eq!(tag_of("0001ffff"), 1);
+        assert_eq!(tag_of("zz"), 0);
+        assert_eq!(tag_of(""), 0);
     }
 
     #[test]
