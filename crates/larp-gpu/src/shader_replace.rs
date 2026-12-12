@@ -1074,7 +1074,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
-    let with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1087,6 +1087,21 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    // Translated pure-table shaders decode raw-view shifts from `t252` bits
+    // 28..29 and omit `SLOT_SHIFTS` (`t253`) from `root_srvs`. Replacement
+    // HLSL shaders receive stripped `t252` words and still read `t253`, which
+    // the host always keeps populated.
+    if !with.root_srvs.contains(&SLOT_SHIFTS)
+        && file.bindings.iter().any(|b| {
+            b.kind == 4
+                && !b.structure
+                && b.space == ROOT_CBV_SPACE
+                && b.lower <= u32::from(SLOT_SHIFTS)
+                && u32::from(SLOT_SHIFTS) <= b.upper
+        })
+    {
+        with.root_srvs.push(SLOT_SHIFTS);
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
