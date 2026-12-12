@@ -2598,6 +2598,7 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
+            crate::indirect::make_at_init(&host.device);
             Some(host)
         }
         Err(e) => {
@@ -3699,7 +3700,7 @@ pub(crate) struct HostList {
     /// With device-removed data on: each indirect execution's note (its
     /// place among `notes`) with the title addresses of its records, their
     /// bytes, and its count (`HostList::note_indirect`).
-    indirect_notes: Mutex<Vec<(u32, u64, u64, Option<u64>)>>,
+    indirect_notes: Mutex<Vec<IndirectNote>>,
     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
     pix_depth: std::sync::atomic::AtomicU32,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
@@ -3727,6 +3728,18 @@ pub(crate) const STAMPS: u32 = 4096;
 
 /// A marker's text and the host range its command reads.
 type Note = (String, Option<(u64, u64)>);
+
+/// An indirect execution's note's place among a list's notes, the title
+/// addresses of its records, their bytes, and its count's, with the host
+/// copies the card reads them from (`HostList::note_indirect`).
+struct IndirectNote {
+    note: u32,
+    args: u64,
+    bytes: u64,
+    count: Option<u64>,
+    args_copy: std::sync::Arc<crate::shadow::Shadow>,
+    count_copy: Option<std::sync::Arc<crate::shadow::Shadow>>,
+}
 
 /// What a title list submitted holds beside its host list
 /// (`crate::list`'s `taking`).
@@ -4269,10 +4282,10 @@ fn record_twin_copy(
     }
 }
 
-/// The words of a list's indirect-work budget in use: 10, and 12 with
-/// `LARP_DRAW_CLAMP` (its clamp's words 10 and 11, `crate::indirect`).
+/// The words of a list's indirect-work budget in use: 10, and 13 with
+/// `LARP_DRAW_CLAMP` (its clamp's words 10 to 12, `crate::indirect`).
 fn budget_words() -> usize {
-    if crate::argscheck::clamp_on() { 12 } else { 10 }
+    if crate::argscheck::clamp_on() { 13 } else { 10 }
 }
 
 /// Whether device-removed data is on (`LARP_D3D12_DRED`, in every
@@ -12161,6 +12174,18 @@ impl Host {
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                         text.push_str(&op_histogram(history));
+                        // `LARP_ARGS_CHECK`: the list's last record checks
+                        // at or before the stopped command (its notes so
+                        // far are the markers before it).
+                        if crate::argscheck::on()
+                            && let Some(r) = run
+                        {
+                            let before = history[..done as usize]
+                                .iter()
+                                .filter(|op| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+                                .count();
+                            text.push_str(&r.args_checks().near(before as u32));
+                        }
                         // An indirect execution stopped: what the title's
                         // memory holds at its records and count now.
                         let stuck = done as usize;
@@ -13020,15 +13045,29 @@ impl HostList {
     /// execution: the title addresses of its records (`bytes` of them) and
     /// of its count, for the removal report's dump of what the title's
     /// memory holds there ([`HostList::indirect_bytes`]).
-    pub(crate) fn note_indirect(&self, args: u64, bytes: u64, count: Option<u64>) {
+    pub(crate) fn note_indirect(
+        &self,
+        (args, bytes, args_copy): (u64, u64, &std::sync::Arc<crate::shadow::Shadow>),
+        count: Option<(u64, &std::sync::Arc<crate::shadow::Shadow>)>,
+    ) {
         if !dred_on() {
             return;
         }
-        let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
-        self.indirect_notes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((at, args, bytes, count));
+        let note = self.notes_len();
+        self.indirect_notes.lock().unwrap_or_else(|e| e.into_inner()).push(IndirectNote {
+            note,
+            args,
+            bytes,
+            count: count.map(|(at, _)| at),
+            args_copy: args_copy.clone(),
+            count_copy: count.map(|(_, c)| c.clone()),
+        });
+    }
+
+    /// The notes the list has so far (with device-removed data on, one per
+    /// marker; else none).
+    pub(crate) fn notes_len(&self) -> u32 {
+        self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32
     }
 
     /// For the removal report: what the title's memory holds now at the
@@ -13037,25 +13076,42 @@ impl HostList {
     /// range no longer there is said, not read).
     fn indirect_bytes(&self, note: u32) -> String {
         let notes = self.indirect_notes.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(&(_, args, bytes, count)) = notes.iter().find(|n| n.0 == note) else {
+        let Some(n) = notes.iter().find(|n| n.note == note) else {
             return String::new();
         };
         let mut text = String::new();
-        let len = bytes.min(256) as usize;
-        match title_bytes(args, len) {
-            Some(b) => text.push_str(&format!(
-                "; the title's memory now at its records {args:#x} (the first {len} of {bytes} bytes, as words): {}",
-                words_text(&b)
-            )),
-            None => text.push_str(&format!("; its records {args:#x}: not readable")),
-        }
-        if let Some(at) = count {
-            match title_bytes(at, 4) {
+        let len = n.bytes.min(256) as usize;
+        // The title's memory, then the host copy where the CPU maps the
+        // bytes the card read.
+        let places = [
+            ("title CPU-side bytes (may differ from what the GPU fetched)", Some(n.args)),
+            ("host copy through its mapping", n.args_copy.mapped_at(n.args)),
+        ];
+        for (what, at) in places {
+            let Some(at) = at else { continue };
+            match title_bytes(at, len) {
                 Some(b) => text.push_str(&format!(
-                    "; its count at {at:#x}: {}",
-                    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                    "; its records, {what}, at {at:#x} (the first {len} of {} bytes, as words): {}",
+                    n.bytes,
+                    words_text(&b)
                 )),
-                None => text.push_str(&format!("; its count at {at:#x}: not readable")),
+                None => text.push_str(&format!("; its records, {what}, at {at:#x}: not readable")),
+            }
+        }
+        if let Some(count) = n.count {
+            let places = [
+                ("title CPU-side", Some(count)),
+                ("host copy", n.count_copy.as_ref().and_then(|c| c.mapped_at(count))),
+            ];
+            for (what, at) in places {
+                let Some(at) = at else { continue };
+                match title_bytes(at, 4) {
+                    Some(b) => text.push_str(&format!(
+                        "; its count, {what}, at {at:#x}: {}",
+                        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                    )),
+                    None => text.push_str(&format!("; its count, {what}, at {at:#x}: not readable")),
+                }
             }
         }
         text
@@ -13733,7 +13789,8 @@ impl HostList {
                     asked[2].fetch_max(u64::from(words.add(9).read_volatile()), Ordering::Relaxed);
                 }
                 // Words 10 and 11, with `LARP_DRAW_CLAMP`: the records its
-                // clamp changed, and the tag of a program it changed.
+                // clamp changed, and the tag of a program it changed (12:
+                // its own budget spent).
                 let words_used = budget_words();
                 if words_used > 10 {
                     crate::argscheck::clamp_landed(words.add(10).read_volatile(), words.add(11).read_volatile());
@@ -13771,7 +13828,7 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+        let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });

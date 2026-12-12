@@ -1924,6 +1924,15 @@ impl Shadow {
         address - self.start
     }
 
+    /// For device-removed reports: where the CPU maps the bytes of the
+    /// buffer the card reads for title `address`, if it does (not for a copy
+    /// whose card side is apart from its CPU side, or that the GPU owns).
+    pub(crate) fn mapped_at(&self, address: u64) -> Option<u64> {
+        let inside = address >= self.start && address - self.start < self.len;
+        (inside && !self.data.is_null() && !self.owned && self.card.is_none())
+            .then(|| self.data as u64 + (address - self.start))
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset. `ask`: who asks,
     /// and what the title declared (diagnostics, `crate::askwhy`).

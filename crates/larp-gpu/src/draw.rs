@@ -7180,7 +7180,7 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        let (bounded, at) = {
+        let (bounded, at, args_checked) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
@@ -7199,8 +7199,8 @@ impl State {
             // records into a place of a scratch buffer.
             // `LARP_DRAW_CLAMP`: a listed program's draw records clamped
             // into the scratch buffer, the title's count buffer kept (as
-            // made if the clamp cannot take them).
-            let guarded = (kind != DISPATCH && crate::argscheck::clamps(p))
+            // made if the clamp cannot take them, or they are too many).
+            let guarded = (kind != DISPATCH && crate::argscheck::clamps(p) && !crate::argscheck::clamp_refuses(stride, max))
                 .then(|| {
                     crate::indirect::bound_records(
                         list,
@@ -7234,11 +7234,11 @@ impl State {
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
-            // `LARP_ARGS_CHECK`: a listed program's records, read on the
-            // card as the execution will read them (`crate::argscheck`).
+            // `LARP_ARGS_CHECK`: a listed program's records and count, the
+            // title's, read on the card (`crate::argscheck`).
             let args_checked = kind != DISPATCH && crate::argscheck::checks(p) && {
                 let mut ring = list.args_checks();
-                ring.take(p, kind, stride).is_some_and(|entry| {
+                ring.take(p, (kind, stride), counter.is_some(), list.notes_len()).is_some_and(|entry| {
                     let made = crate::indirect::record_check_draws(
                         list,
                         (&args.buffer, offset),
@@ -7259,7 +7259,7 @@ impl State {
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
-            (bounded, at)
+            (bounded, at, args_checked)
         };
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
@@ -7269,6 +7269,10 @@ impl State {
         };
         if !ran {
             why("prepare failed");
+            // (No execution follows the check: its entry is not read.)
+            if args_checked {
+                list.args_checks().untake();
+            }
             return false;
         }
         // With device-removed data on: the execution's layout and where it
@@ -7285,7 +7289,7 @@ impl State {
             };
             format!("kind {kind} max {max} stride {stride} args {arguments:#x} (host {host_args:#x}) {counted}")
         };
-        list.note_indirect(arguments, len, count);
+        list.note_indirect((arguments, len, &args), counter.as_ref().map(|(s, at)| (*at, s)));
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let what = if crate::host::dred_on() {

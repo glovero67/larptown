@@ -4,15 +4,18 @@
 //!
 //! `LARP_ARGS_CHECK=<hash,hash,... | all>`: before each indirect draw or
 //! mesh dispatch of a listed program (any of its stages' hashes, or a
-//! prefix of eight digits or more), one group reads the records the
-//! execution will read (`crate::indirect::record_check_draws`) and writes
-//! eight words into a ring of the list's own, in memory the CPU maps. Once
-//! the list has run (its landing, `crate::host` `read_backs`), each entry
-//! is read: a WARN for a record over the bounds (instances over
-//! `LARP_ARGS_CHECK_INST`, 65,536 by default; vertices times instances
-//! over `LARP_ARGS_CHECK_PRIMS`, 2^26 by default; a count over `max`), at
-//! most [`WARNS_A_MINUTE`] lines a minute, and once a minute an INFO line
-//! of the largest values seen per program.
+//! prefix of eight digits or more), one group reads the title's records
+//! and count (`crate::indirect::record_check_draws`; with the clamp below
+//! on, the execution reads clamped ones, so the check sees what it would
+//! read without it) and writes eight words into a ring of the list's own,
+//! in memory the CPU maps. Once the list has run (its landing,
+//! `crate::host` `read_backs`), each entry is read: a WARN for a record
+//! over the bounds (instances over `LARP_ARGS_CHECK_INST`, 65,536 by
+//! default; vertices times instances over `LARP_ARGS_CHECK_PRIMS`, 2^26 by
+//! default; a count over `max`, all ones included), at most
+//! [`WARNS_A_MINUTE`] lines a minute, and once a minute an INFO line of the
+//! largest values seen per program. A list the card stopped in never
+//! lands: the device-removed report gives its last entries ([`OnList::near`]).
 //!
 //! `LARP_DRAW_CLAMP=<hash,hash,... | all>` changes what runs: a listed
 //! program's draw and mesh records are clamped on the card into the list's
@@ -20,8 +23,11 @@
 //! instances at most `LARP_DRAW_CLAMP_INST` (262,144 by default), an
 //! all-ones instance count or a vertex count of 2^23 or more runs empty,
 //! vertices times instances at most 2^26, records past the count up to
-//! `max` zeroed, and the list's budget. The records changed are an INFO
-//! line ([`clamp_landed`]).
+//! `max` zeroed, and a per-list budget of the guard's own (not the split
+//! dispatches'). Executions of more than [`CLAMP_MOST_RECORDS`] records or
+//! [`CLAMP_MOST_BYTES`] of them run as made (counted). The records changed
+//! are an INFO line, and once a minute the totals and the scratch's
+//! high-water mark ([`clamp_landed`]).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -180,7 +186,7 @@ pub(crate) fn clamp_instances() -> u32 {
     clamp_config().instances
 }
 
-/// A program's tag for the clamp's budget word 11: the first four digits of
+/// A program's tag for the clamp's budget word 11: the first six digits of
 /// its first stage's hash. The program is kept by tag for the report.
 pub(crate) fn clamp_tag(p: &HostPipeline) -> u32 {
     let tag = tag_of(p.stages.first().map_or("", |s| s.shader.hash.as_str()));
@@ -189,10 +195,41 @@ pub(crate) fn clamp_tag(p: &HostPipeline) -> u32 {
     tag
 }
 
-/// The first four hex digits of `hash`, as a number (0 if they are not).
+/// The first six hex digits of `hash`, as a number (0 if they are not).
 pub(crate) fn tag_of(hash: &str) -> u32 {
-    hash.get(..4).and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(0)
+    hash.get(..6).and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(0)
 }
+
+/// The most records, and record bytes, a clamped execution may have: more
+/// are executed as made ([`clamp_refuses`]).
+pub(crate) const CLAMP_MOST_RECORDS: u32 = 65_535 * 64;
+pub(crate) const CLAMP_MOST_BYTES: u64 = 1 << 20;
+
+/// Whether an execution of `max` records of `stride` bytes is too big to
+/// clamp (one dispatch of 64-thread groups; the list's scratch): counted.
+pub(crate) fn clamp_refuses(stride: u32, max: u32) -> bool {
+    let refused = refuses(stride, max);
+    if refused {
+        CLAMP_REFUSED.fetch_add(1, Ordering::Relaxed);
+    }
+    refused
+}
+
+fn refuses(stride: u32, max: u32) -> bool {
+    max > CLAMP_MOST_RECORDS || u64::from(stride) * u64::from(max) > CLAMP_MOST_BYTES
+}
+
+/// A clamp was recorded; its list's scratch buffer is used up to `used`
+/// bytes now.
+pub(crate) fn clamp_recorded(used: u64) {
+    CLAMP_RECORDED.fetch_add(1, Ordering::Relaxed);
+    CLAMP_SCRATCH.fetch_max(used, Ordering::Relaxed);
+}
+
+static CLAMP_REFUSED: AtomicU64 = AtomicU64::new(0);
+static CLAMP_RECORDED: AtomicU64 = AtomicU64::new(0);
+static CLAMP_SCRATCH: AtomicU64 = AtomicU64::new(0);
+static CLAMP_MINUTE: Mutex<Option<Instant>> = Mutex::new(None);
 
 static TAGS: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
 
@@ -200,15 +237,34 @@ static TAGS: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
 static CLAMPED: AtomicU64 = AtomicU64::new(0);
 static CLAMP_LINES: Mutex<RateLimit> = Mutex::new(RateLimit::new(WARNS_A_MINUTE, Duration::from_secs(60)));
 
-/// A list's run of the clamp changed `changed` records (budget word 10),
-/// one of them of the program tagged `tag` (word 11): an INFO line, at most
-/// [`WARNS_A_MINUTE`] a minute.
+/// A list's last run with `LARP_DRAW_CLAMP` on (its budget words read): its
+/// clamp changed `changed` records (budget word 10), one of them of the
+/// program tagged `tag` (word 11). An INFO line when it changed any, at
+/// most [`WARNS_A_MINUTE`] a minute, and once a minute one of the totals.
 pub(crate) fn clamp_landed(changed: u32, tag: u32) {
+    let now = Instant::now();
+    {
+        let mut minute = CLAMP_MINUTE.lock().unwrap_or_else(|e| e.into_inner());
+        if minute.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(60)) {
+            let started = minute.is_some();
+            *minute = Some(now);
+            if started {
+                tracing::info!(
+                    "draw clamp: {} executions clamped, {} records changed, {} executions too big to clamp (run as \
+                     made), list scratch high-water {} bytes, since the start",
+                    CLAMP_RECORDED.load(Ordering::Relaxed),
+                    CLAMPED.load(Ordering::Relaxed),
+                    CLAMP_REFUSED.load(Ordering::Relaxed),
+                    CLAMP_SCRATCH.load(Ordering::Relaxed),
+                );
+            }
+        }
+    }
     if changed == 0 {
         return;
     }
     let total = CLAMPED.fetch_add(u64::from(changed), Ordering::Relaxed) + u64::from(changed);
-    let Some(held) = CLAMP_LINES.lock().unwrap_or_else(|e| e.into_inner()).allow(Instant::now()) else {
+    let Some(held) = CLAMP_LINES.lock().unwrap_or_else(|e| e.into_inner()).allow(now) else {
         return;
     };
     let program = TAGS
@@ -218,7 +274,7 @@ pub(crate) fn clamp_landed(changed: u32, tag: u32) {
         .and_then(|t| t.get(&tag).cloned())
         .unwrap_or_else(|| "?".to_owned());
     tracing::info!(
-        "draw clamp: {changed} records changed in one list (one of program tag {tag:04x} {program}); {total} since the \
+        "draw clamp: {changed} records changed in one list (one of program tag {tag:06x} {program}); {total} since the \
          start{}",
         if held > 0 { format!(" ({held} lines held back before this one)") } else { String::new() },
     );
@@ -235,6 +291,11 @@ struct Checked {
     program: String,
     kind: u32,
     stride: u32,
+    /// The execution has a count buffer (a count of all ones is a count).
+    counted: bool,
+    /// The list's notes before it (`crate::host` `HostList::notes_len`):
+    /// with device-removed data on, where it stands among the commands.
+    note: u32,
 }
 
 /// A list's ring and the executions it checked since its reset.
@@ -255,7 +316,7 @@ static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 
 impl OnList {
     /// The GPU address of the next entry for an execution of `p`, taken.
-    pub(crate) fn take(&mut self, p: &HostPipeline, kind: u32, stride: u32) -> Option<u64> {
+    pub(crate) fn take(&mut self, p: &HostPipeline, (kind, stride): (u32, u32), counted: bool, note: u32) -> Option<u64> {
         if self.checked.len() >= RING_ENTRIES {
             NOT_MADE.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -269,7 +330,7 @@ impl OnList {
         // SAFETY: a live buffer.
         let base = unsafe { buffer.GetGPUVirtualAddress() };
         let at = base + (self.checked.len() * ENTRY_WORDS * 4) as u64;
-        self.checked.push(Checked { program: p.name.clone(), kind, stride });
+        self.checked.push(Checked { program: p.name.clone(), kind, stride, counted, note });
         Some(at)
     }
 
@@ -290,21 +351,53 @@ impl OnList {
         };
         let mut seen = Vec::with_capacity(self.checked.len());
         for (i, c) in self.checked.drain(..).enumerate() {
-            let mut words = [0u32; ENTRY_WORDS];
-            for (k, w) in words.iter_mut().enumerate() {
-                // SAFETY: the ring holds RING_ENTRIES entries; the list that
-                // wrote them has run.
-                *w = unsafe { (data as *const u32).add(i * ENTRY_WORDS + k).read_volatile() };
-            }
-            seen.push((c, Entry::from_words(words)));
+            let e = entry_at(data, i, c.counted);
+            seen.push((c, e));
         }
         report(seen);
+    }
+
+    /// For the device-removed report of a list that stopped: the last
+    /// [`NEAR`] entries of executions before its `before`-th note (the
+    /// stopped command's and the ones before it: the check runs ahead of
+    /// its execution). The card may not have finished writing them.
+    pub(crate) fn near(&self, before: u32) -> String {
+        let Some((_, data)) = self.ring else { return String::new() };
+        let at: Vec<usize> = (0..self.checked.len()).filter(|&i| self.checked[i].note < before).collect();
+        let mut text = String::new();
+        for &i in at.iter().rev().take(NEAR).rev() {
+            let c = &self.checked[i];
+            let e = entry_at(data, i, c.counted);
+            text.push_str(&format!(
+                "; args check entry {i} (may be partial) {} kind {} stride {}: {}",
+                c.program,
+                c.kind,
+                c.stride,
+                e.text()
+            ));
+        }
+        text
     }
 
     /// The list is reset: nothing it checked is read any more.
     pub(crate) fn clear(&mut self) {
         self.checked.clear();
     }
+}
+
+/// The entries of a stopped list the device-removed report gives.
+const NEAR: usize = 2;
+
+/// The `i`-th entry of the ring mapped at `data`.
+fn entry_at(data: usize, i: usize, counted: bool) -> Entry {
+    let mut words = [0u32; ENTRY_WORDS];
+    for (k, w) in words.iter_mut().enumerate() {
+        // SAFETY: the ring holds RING_ENTRIES entries, `i` among them; it
+        // stays mapped while the list holds it. The card writes it at most
+        // (each word read is one it held at some moment).
+        *w = unsafe { (data as *const u32).add(i * ENTRY_WORDS + k).read_volatile() };
+    }
+    Entry::from_words(words, counted)
 }
 
 /// One checked execution's entry.
@@ -319,10 +412,12 @@ pub(crate) struct Entry {
     pub(crate) read: u32,
     pub(crate) all_ones: u32,
     pub(crate) live: u32,
+    /// There was a count buffer (`count` is its value, all ones included).
+    pub(crate) counted: bool,
 }
 
 impl Entry {
-    fn from_words(w: [u32; ENTRY_WORDS]) -> Entry {
+    fn from_words(w: [u32; ENTRY_WORDS], counted: bool) -> Entry {
         Entry {
             vertices: w[0],
             instances: w[1],
@@ -332,11 +427,28 @@ impl Entry {
             read: w[5],
             all_ones: w[6],
             live: w[7],
+            counted,
         }
     }
 
     fn has_count(&self) -> bool {
-        self.count != u32::MAX
+        self.counted
+    }
+
+    /// Its values, as the WARN line gives them.
+    fn text(&self) -> String {
+        format!(
+            "count {} max {} read {}, largest vertices {} instances {} vertices x instances {}, all-ones records {}, \
+             drawing records {}",
+            if self.has_count() { self.count.to_string() } else { "none".to_owned() },
+            self.max,
+            self.read,
+            self.vertices,
+            self.instances,
+            self.product,
+            self.all_ones,
+            self.live
+        )
     }
 
     /// Why the entry is over `limits`, if it is.
@@ -451,20 +563,12 @@ fn report(seen: Vec<(Checked, Entry)>) {
         }
         if let Some(refused) = r.warns.allow(now) {
             tracing::warn!(
-                "args check: indirect {} kind {} stride {} over the bounds ({}): count {} max {} read {}, largest \
-                 vertices {} instances {} vertices x instances {}, all-ones records {}, drawing records {}{}",
+                "args check: indirect {} kind {} stride {} over the bounds ({}): {}{}",
                 c.program,
                 c.kind,
                 c.stride,
                 why.join(", "),
-                if e.has_count() { e.count.to_string() } else { "none".to_owned() },
-                e.max,
-                e.read,
-                e.vertices,
-                e.instances,
-                e.product,
-                e.all_ones,
-                e.live,
+                e.text(),
                 if refused > 0 { format!(" ({refused} lines held back before this one)") } else { String::new() },
             );
         }
@@ -535,10 +639,22 @@ mod tests {
     #[test]
     fn entries_over_the_limits() {
         let limits = Limits { instances: 65_536, prims: 1 << 26 };
-        let fine = Entry { vertices: 6, instances: 300, product: 1800, count: 40, max: 4096, read: 40, all_ones: 0, live: 40 };
+        let fine = Entry {
+            vertices: 6,
+            instances: 300,
+            product: 1800,
+            count: 40,
+            max: 4096,
+            read: 40,
+            all_ones: 0,
+            live: 40,
+            counted: true,
+        };
         assert!(fine.over(limits).is_empty());
-        let no_count = Entry { count: u32::MAX, max: 1, ..fine };
+        let no_count = Entry { counted: false, count: u32::MAX, max: 1, ..fine };
         assert!(no_count.over(limits).is_empty(), "no count buffer is not a count over max");
+        // A count buffer holding all ones is a count, over max.
+        assert_eq!(Entry { count: u32::MAX, ..fine }.over(limits), ["count over max"]);
         assert_eq!(Entry { instances: 65_537, ..fine }.over(limits), ["instances"]);
         assert_eq!(Entry { product: (1 << 26) + 1, ..fine }.over(limits), ["vertices x instances"]);
         assert_eq!(Entry { count: 4097, ..fine }.over(limits), ["count over max"]);
@@ -563,8 +679,28 @@ mod tests {
     #[test]
     fn most_keeps_the_largest_values() {
         let mut m = Most::default();
-        let a = Entry { vertices: 6, instances: 10, product: 60, count: 3, max: 64, read: 3, all_ones: 0, live: 3 };
-        let b = Entry { vertices: 4, instances: 900, product: 3600, count: u32::MAX, max: 16, read: 16, all_ones: 2, live: 14 };
+        let a = Entry {
+            vertices: 6,
+            instances: 10,
+            product: 60,
+            count: 3,
+            max: 64,
+            read: 3,
+            all_ones: 0,
+            live: 3,
+            counted: true,
+        };
+        let b = Entry {
+            vertices: 4,
+            instances: 900,
+            product: 3600,
+            count: u32::MAX,
+            max: 16,
+            read: 16,
+            all_ones: 2,
+            live: 14,
+            counted: false,
+        };
         m.add(&a, false);
         m.add(&b, true);
         assert_eq!(
@@ -574,11 +710,22 @@ mod tests {
     }
 
     #[test]
-    fn tags_are_the_first_four_digits() {
-        assert_eq!(tag_of("b3ba0ef9ee352720"), 0xb3ba);
-        assert_eq!(tag_of("0001ffff"), 1);
+    fn tags_are_the_first_six_digits() {
+        assert_eq!(tag_of("b3ba0ef9ee352720"), 0xb3ba0e);
+        assert_eq!(tag_of("000001ff"), 1);
         assert_eq!(tag_of("zz"), 0);
         assert_eq!(tag_of(""), 0);
+    }
+
+    #[test]
+    fn clamp_refuses_what_one_dispatch_or_the_scratch_cannot_take() {
+        assert!(!refuses(20, 4096));
+        assert!(!refuses(16, 65_536));
+        assert!(refuses(20, 65_536), "1.25 MB of records");
+        assert!(!refuses(12, 87_381));
+        assert!(refuses(12, 87_382));
+        assert!(refuses(4, CLAMP_MOST_RECORDS + 1));
+        assert!(refuses(20, u32::MAX));
     }
 
     #[test]

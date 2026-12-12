@@ -65,6 +65,13 @@ RWStructuredBuffer<uint> dst_args : register(u0);
 // records run empty.
 RWStructuredBuffer<uint> budget : register(u1);
 static const uint BUDGET = 1u << 27;
+// The budget's word: the guard (LARP_DRAW_CLAMP) charges one of its own,
+// so its draws cannot use up what the split dispatches run on.
+#ifdef GUARD
+#define SPENT 12
+#else
+#define SPENT 0
+#endif
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
@@ -114,6 +121,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint src_at = (args_offset / 4u) + id.x * stride_words;
     uint dst_at = id.x * stride_words;
     uint rkind = kind;
+#ifdef GUARD
+    // The guard's kind has the program's tag above its low byte.
+    rkind = kind & 0xffu;
+#endif
     uint cost = 0;
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
@@ -213,7 +224,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             group_all_fit = 1u;
         } else {
             uint before;
-            InterlockedOr(budget[0], 0, before);
+            InterlockedOr(budget[SPENT], 0, before);
             bool all_fit = false;
             while (before < BUDGET) {
                 uint next;
@@ -232,7 +243,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 }
                 if (next == before) break;
                 uint prev;
-                InterlockedCompareExchange(budget[0], before, next, prev);
+                InterlockedCompareExchange(budget[SPENT], before, next, prev);
                 if (prev == before) break;
                 before = prev;
             }
@@ -282,10 +293,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (changed_count != 0) {
             InterlockedAdd(budget[5], changed_count, was);
 #ifdef GUARD
-            // The guard's own: records it changed, and the tag (bits 16 up
-            // of has_count) of a program it changed one of.
+            // The guard's own: records it changed, and the tag (bits 8 up
+            // of kind) of a program it changed one of.
             InterlockedAdd(budget[10], changed_count, was);
-            InterlockedMax(budget[11], has_count >> 16, was);
+            InterlockedMax(budget[11], kind >> 8, was);
 #endif
         }
     }
@@ -502,31 +513,40 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
 /// `LARP_DRAW_CLAMP`: the clamp compiled with `GUARD` (instances capped
 /// at `LARP_DRAW_CLAMP_INST`, all-ones instance counts run empty, records
 /// past the count up to max zeroed, the changes counted in budget words 10
-/// and 11), made at its first use.
+/// and 11, its budget in word 12), made with the host ([`make_at_init`]).
 fn guard() -> Option<&'static Clamp> {
-    static GUARD: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    GUARD
-        .get_or_init(|| {
-            use windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO;
-            let device = &host()?.device;
-            let instances = std::ffi::CString::new(format!("{}u", crate::argscheck::clamp_instances())).ok()?;
-            let defines = [
-                D3D_SHADER_MACRO { Name: s!("GUARD"), Definition: s!("1") },
-                D3D_SHADER_MACRO {
-                    Name: s!("GUARD_INSTANCES"),
-                    Definition: windows::core::PCSTR(instances.as_ptr().cast()),
-                },
-                D3D_SHADER_MACRO::default(),
-            ];
-            match make_from(device, SOURCE, Some(defines.as_ptr())) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    tracing::warn!(error = %e, "no draw clamp: LARP_DRAW_CLAMP does nothing");
-                    None
-                }
-            }
-        })
-        .as_ref()
+    GUARD.get_or_init(|| make_guard(&host()?.device)).as_ref()
+}
+
+static GUARD: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+
+fn make_guard(device: &ID3D12Device) -> Option<Clamp> {
+    use windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO;
+    let instances = std::ffi::CString::new(format!("{}u", crate::argscheck::clamp_instances())).ok()?;
+    let defines = [
+        D3D_SHADER_MACRO { Name: s!("GUARD"), Definition: s!("1") },
+        D3D_SHADER_MACRO { Name: s!("GUARD_INSTANCES"), Definition: windows::core::PCSTR(instances.as_ptr().cast()) },
+        D3D_SHADER_MACRO::default(),
+    ];
+    match make_from(device, SOURCE, Some(defines.as_ptr())) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!(error = %e, "no draw clamp: LARP_DRAW_CLAMP does nothing");
+            None
+        }
+    }
+}
+
+/// When the host is made, on `device`: the pipelines of the switches that
+/// are on (`LARP_ARGS_CHECK`'s check, `LARP_DRAW_CLAMP`'s guard), so that
+/// no recording thread compiles them at its first use.
+pub(crate) fn make_at_init(device: &ID3D12Device) {
+    if crate::argscheck::on() {
+        DRAW_CHECK.get_or_init(|| make_check(device));
+    }
+    if crate::argscheck::clamp_on() {
+        GUARD.get_or_init(|| make_guard(device));
+    }
 }
 
 /// `LARP_DRAW_CLAMP`: records, in `list`, the clamp of the draw or mesh
@@ -535,7 +555,7 @@ fn guard() -> Option<&'static Clamp> {
 /// and the list's budget, and the global barrier after it
 /// ([`clamp_into_at`]). The execution reads the scratch with the title's
 /// count buffer still: records from the count to `max` are zeroed. `tag`
-/// (16 bits) names the program in budget word 11 when a record changed.
+/// (24 bits) names the program in budget word 11 when a record changed.
 /// The scratch buffer, and where in it the records are; `None`, with
 /// nothing recorded, if the layout does not fit the clamp.
 pub(crate) fn bound_records(
@@ -549,7 +569,11 @@ pub(crate) fn bound_records(
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget) = (guard()?, list.budget()?);
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, (tag & 0xffff) << 16).then_some((dst, at))
+    let recorded = clamp_into_at(list, c, (&dst, at), budget, src, count, spec, (tag & 0xff_ffff) << 8);
+    if recorded {
+        crate::argscheck::clamp_recorded(at + bytes);
+    }
+    recorded.then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
@@ -811,28 +835,33 @@ void main(uint gi : SV_GroupIndex) {
 const CHECK_MOST: u32 = 16_384;
 
 fn draw_check() -> Option<&'static Clamp> {
-    static CHECK: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    CHECK
-        .get_or_init(|| {
-            let device = &host()?.device;
-            match make_from(device, CHECK_SOURCE, None) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    tracing::warn!(error = %e, "no indirect record check: LARP_ARGS_CHECK does nothing");
-                    None
-                }
-            }
-        })
-        .as_ref()
+    DRAW_CHECK.get_or_init(|| make_check(&host()?.device)).as_ref()
+}
+
+static DRAW_CHECK: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+
+fn make_check(device: &ID3D12Device) -> Option<Clamp> {
+    match make_from(device, CHECK_SOURCE, None) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!(error = %e, "no indirect record check: LARP_ARGS_CHECK does nothing");
+            None
+        }
+    }
 }
 
 /// `LARP_ARGS_CHECK`: in `list`, before the execution of the draw or mesh
-/// records at `src` (`kind`, `stride`, `max`, the count at `count`), one
-/// group of [`CHECK_SOURCE`] that reads them as the execution will and
-/// writes its eight words at `entry` (a place of the list's ring,
+/// records at `src` (`kind`, `stride`, `max`, the count at `count`: the
+/// title's, which the execution reads unless `LARP_DRAW_CLAMP` clamps
+/// them first), one group of [`CHECK_SOURCE`] that reads them and writes
+/// its eight words at `entry` (a place of the list's ring,
 /// `crate::argscheck`). Nothing the execution reads is written, so no
-/// barrier follows; the title's barrier into execute-indirect, widened to
-/// compute reads (`crate::barriers` `Read::widen`), orders its reads.
+/// barrier follows. Before it, the title's barrier into execute-indirect,
+/// widened to compute reads (`crate::barriers` `Read::widen`), orders its
+/// reads; the layer adds none of its own. So where the title orders a
+/// record's write before the fetch other than by such a barrier (a wait
+/// for a value, the list's cut), the check may read bytes older than the
+/// fetch does: a warning can then be false, or a bad record missed.
 /// Replaces the list's compute root signature and pipeline (callers bind
 /// theirs after). False, with nothing recorded, if the layout or the
 /// check is not there.
@@ -948,7 +977,9 @@ fn record_clamp_at(
     else {
         return false;
     };
-    let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
+    // `how`'s low byte goes to `has_count`, the rest above `kind`'s (the
+    // guard's program tag, [`bound_records`]).
+    let constants = [kind | (how & !0xff), stride, records, args_offset, has_count | (how & 0xff), count_offset];
     record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
     true
 }
@@ -1037,6 +1068,11 @@ mod clamp_shader_tests {
 
     /// `source` compiled as the host compiles it: its errors, if any.
     fn compile_errors(source: &str, defines: &[(PCSTR, PCSTR)]) -> Option<String> {
+        compiled(source, defines).err()
+    }
+
+    /// `source` compiled as the host compiles it: the code, or the errors.
+    fn compiled(source: &str, defines: &[(PCSTR, PCSTR)]) -> Result<Vec<u8>, String> {
         use windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO;
         let mut macros: Vec<D3D_SHADER_MACRO> = defines
             .iter()
@@ -1061,15 +1097,17 @@ mod clamp_shader_tests {
                 Some(&mut errors),
             )
         };
-        if res.is_ok() && code.is_some() {
-            return None;
+        // SAFETY: the blobs' own bytes.
+        let bytes = |b: &ID3DBlob| unsafe {
+            std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec()
+        };
+        match (res, code) {
+            (Ok(()), Some(code)) => Ok(bytes(&code)),
+            (res, _) => Err(format!(
+                "{res:?}: {}",
+                errors.map(|e| String::from_utf8_lossy(&bytes(&e)).into_owned()).unwrap_or_default()
+            )),
         }
-        let text = errors.map(|e| {
-            // SAFETY: the blob's own bytes.
-            let bytes = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
-            String::from_utf8_lossy(bytes).into_owned()
-        });
-        Some(format!("{res:?}: {}", text.unwrap_or_default()))
     }
 
     const GUARD_DEFINES: [(PCSTR, PCSTR); 2] = [(s!("GUARD"), s!("1")), (s!("GUARD_INSTANCES"), s!("262144u"))];
@@ -1093,6 +1131,13 @@ mod clamp_shader_tests {
             }
         }
         assert_eq!(guarded, 3);
+        // Without it, the budget's word is the literal one it was.
+        let before = SOURCE
+            .replace("#ifdef GUARD\n#define SPENT 12\n#else\n#define SPENT 0\n#endif\n", "")
+            .replace("#ifdef GUARD\r\n#define SPENT 12\r\n#else\r\n#define SPENT 0\r\n#endif\r\n", "")
+            .replace("budget[SPENT]", "budget[0]");
+        assert!(!before.contains("SPENT"));
+        assert_eq!(compiled(&before, &[]), compiled(SOURCE, &[]), "the clamp's code without the guard changed");
     }
 
     #[test]
@@ -1172,7 +1217,7 @@ mod clamp_shader_tests {
                 (&src, 0),
                 Some((&count, 0)),
                 (1, 20, 5),
-                0xb3ba << 16,
+                0xb3ba0e << 8,
             ));
             list.Close().expect("Close");
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
@@ -1189,8 +1234,10 @@ mod clamp_shader_tests {
             assert_eq!(record(3)[..2], [0, 0], "past the count: zeroed");
             assert_eq!(record(4)[..2], [0, 0], "past the count: zeroed");
             assert_eq!(*budget_p.add(10), 2, "two records changed");
-            assert_eq!(*budget_p.add(11), 0xb3ba, "the program's tag");
+            assert_eq!(*budget_p.add(11), 0xb3ba0e, "the program's tag");
             assert_eq!(*budget_p.add(5), 2);
+            assert_eq!(*budget_p.add(0), 0, "the split dispatches' budget is not charged");
+            assert_eq!(*budget_p.add(12), 6 * 262_144 + 6 * 10, "the guard's own budget is");
         }
     }
 
