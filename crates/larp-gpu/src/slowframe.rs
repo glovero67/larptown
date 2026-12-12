@@ -235,10 +235,21 @@ pub(crate) enum Made {
     /// A texture placed by D3D12 Memory Allocator (`crate::texheap`); its
     /// bytes are those of the heaps it made for it.
     Texture,
+    /// Of those, the ones made on a thread inside a submission
+    /// (`crate::submitzones::submitting`): on the send path.
+    TextureInSubmission,
+    /// A registry texture used again instead of made (`crate::texreuse`);
+    /// its bytes are the texture's.
+    TextureReused,
+    /// Uploads of the texture events that a drain read and detiled itself
+    /// (`crate::texevents::take`, on the send path): the texture threads
+    /// had not reached them. The time includes waits for a read a thread
+    /// was in; the bytes are 0.
+    DrainRead,
 }
 
-const MADES: usize = 6;
-const MADE_KEYS: [&str; MADES] = ["heap", "pcheap", "commit", "placed", "map", "tex"];
+const MADES: usize = 9;
+const MADE_KEYS: [&str; MADES] = ["heap", "pcheap", "commit", "placed", "map", "tex", "texsub", "texreuse", "texdrain"];
 
 /// Per [`Made`] since the last frame: calls, nanoseconds, bytes.
 static MADE_SUM: [[AtomicU64; 3]; MADES] = [const { [const { AtomicU64::new(0) }; 3] }; MADES];
@@ -247,9 +258,14 @@ static MADE_MAX: AtomicU64 = AtomicU64::new(0);
 
 /// `what` of `bytes` took `spent`.
 pub(crate) fn made(what: Made, bytes: u64, spent: Duration) {
+    made_many(what, 1, bytes, spent);
+}
+
+/// `n` of `what`, of `bytes` in all, took `spent` together.
+pub(crate) fn made_many(what: Made, n: u64, bytes: u64, spent: Duration) {
     let ns = spent.as_nanos() as u64;
     let sum = &MADE_SUM[what as usize];
-    sum[0].fetch_add(1, Relaxed);
+    sum[0].fetch_add(n, Relaxed);
     sum[1].fetch_add(ns, Relaxed);
     sum[2].fetch_add(bytes, Relaxed);
     MADE_MAX.fetch_max(ns, Relaxed);
@@ -637,6 +653,9 @@ mod tests {
         // The places after the submission's are not stages of it.
         assert_eq!(Place::Queue as usize, STAGES);
         assert_eq!(MADE_KEYS[Made::Texture as usize], "tex");
+        assert_eq!(MADE_KEYS[Made::TextureInSubmission as usize], "texsub");
+        assert_eq!(MADE_KEYS[Made::TextureReused as usize], "texreuse");
+        assert_eq!(MADE_KEYS[Made::DrainRead as usize], "texdrain");
     }
 
     #[test]
@@ -693,6 +712,8 @@ mod tests {
                 let mut made = [[0; 3]; MADES];
                 made[Made::PcHeap as usize] = [1, 40_000_000, 128 << 20];
                 made[Made::Map as usize] = [5, 100_000, 0];
+                made[Made::TextureInSubmission as usize] = [700, 21_000_000, 0];
+                made[Made::TextureReused as usize] = [1800, 900_000, 90 << 20];
                 made
             },
             made_max: 40_000_000,
@@ -714,6 +735,9 @@ mod tests {
         assert!(said.contains(" z_sync=0.0 z_host=2.5 z_n=3 z_max=1103.0 | mk_heap_n=0 "), "{said}");
         assert!(said.contains(" mk_pcheap_n=1 mk_pcheap_ms=40.0 mk_pcheap_mb=128 "), "{said}");
         assert!(said.contains(" mk_map_n=5 mk_map_ms=0.1 mk_map_mb=0 "), "{said}");
+        assert!(said.contains(" mk_texsub_n=700 mk_texsub_ms=21.0 mk_texsub_mb=0 "), "{said}");
+        assert!(said.contains(" mk_texreuse_n=1800 mk_texreuse_ms=0.9 mk_texreuse_mb=90 "), "{said}");
+        assert!(said.contains(" mk_texdrain_n=0 mk_texdrain_ms=0.0 mk_texdrain_mb=0 mk_max="), "{said}");
         assert!(said.ends_with(
             " mk_max=40.0 | exec_faults=576975 vram_used=13594 vram_budget=13769 shared_used=1137 \
              vm_evict_mb=0 vm_out_mb=0 vm_in_mb=0"

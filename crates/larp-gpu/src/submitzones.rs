@@ -207,6 +207,12 @@ impl Drop for Opened {
     }
 }
 
+/// With slow frames on: whether this thread is inside a submission
+/// (`Host::submit`). False whenever slow frames are off.
+pub(crate) fn submitting() -> bool {
+    TIMED.with(|t| t.get().is_some())
+}
+
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
     if crate::slowframe::on() {

@@ -141,7 +141,12 @@ pub(crate) fn texture(
     };
     if let Some((at, heaps)) = probe {
         let grown = self::bytes().map_or(0, |[now, _]| now.saturating_sub(heaps));
-        crate::slowframe::made(crate::slowframe::Made::Texture, grown, at.elapsed());
+        let spent = at.elapsed();
+        crate::slowframe::made(crate::slowframe::Made::Texture, grown, spent);
+        // On the send path: a drain or a slot made for one.
+        if crate::submitzones::submitting() {
+            crate::slowframe::made(crate::slowframe::Made::TextureInSubmission, grown, spent);
+        }
     }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();

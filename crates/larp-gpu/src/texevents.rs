@@ -424,7 +424,8 @@ const MIP_HANDLE: usize = 3;
 /// writes a record, and the levels' footprints follow from the
 /// description. Placing a texture in a heap in the title's call took 3.5
 /// ms of a 20 ms stretch of the title's serial thread where many views
-/// were written (a kernel trace).
+/// were written (a kernel trace). With `crate::texreuse` on, the texture may
+/// be one of the same description that the registry let go.
 pub(crate) struct Hosted {
     /// The host's description of it.
     desc: D3D12_RESOURCE_DESC,
@@ -437,6 +438,9 @@ pub(crate) struct Hosted {
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
     ready: AtomicBool,
+    /// Its texture is one used again (`crate::texreuse`): made in the
+    /// shader-read state, not the copy state, drained or not.
+    reused: AtomicBool,
     /// The submission whose lists its first drain's copy went ahead of (0:
     /// not drained yet): a list of a submission before it may run before
     /// the copy ([`hold`]).
@@ -515,6 +519,7 @@ impl Hosted {
             made: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
+            reused: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
             left: AtomicBool::new(false),
@@ -576,6 +581,15 @@ impl Hosted {
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
+                // One of the same description the registry let go, if one
+                // is kept (`crate::texreuse`): in the shader-read state.
+                if self.reusable()
+                    && let Some((texture, bytes)) = crate::texreuse::take(&self.desc)
+                {
+                    self.reused.store(true, Relaxed);
+                    self.count_made(bytes, by);
+                    return Some((texture, bytes));
+                }
                 let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
@@ -598,17 +612,43 @@ impl Hosted {
                          footprints were worked out from (said once; counted)"
                     );
                 }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
-                MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
+                self.count_made(bytes, by);
                 Some((texture, bytes))
             })
             .as_ref()
             .map(|(texture, _)| texture)
+    }
+
+    /// Its texture was made (or taken from `crate::texreuse`), of `bytes`,
+    /// for `by`: counted.
+    fn count_made(&self, bytes: u64, by: Maker) {
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        MADE_BY[by as usize].fetch_add(1, Relaxed);
+    }
+
+    /// Whether its texture may come from `crate::texreuse` and go back
+    /// there: one of the registry's own events (a mip handle's texture is
+    /// moved by `crate::mips` too), which rests in the shader-read state.
+    fn reusable(&self) -> bool {
+        self.kind != MIP_HANDLE && self.rest == SHADER_READ && crate::texreuse::on()
+    }
+
+    /// Its texture is one used again (`crate::texreuse`): it was made in the
+    /// shader-read state.
+    pub(crate) fn reused(&self) -> bool {
+        self.reused.load(Relaxed)
+    }
+
+    /// Whether its texture is in its resting state ([`Hosted::rest`]) now,
+    /// not the copy-destination state it is made in: it has had a drain, or
+    /// it is one used again.
+    pub(crate) fn resting(&self) -> bool {
+        self.ready() || self.reused()
     }
 
     /// The texture if it was made.
@@ -672,8 +712,13 @@ impl Drop for Hosted {
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
-        crate::host::retire(texture);
+        // A running submission may still read it. One in the shader-read
+        // state goes to `crate::texreuse` once none can.
+        if self.reusable() && self.resting() {
+            crate::host::retire(crate::texreuse::Back::new(&self.desc, texture, bytes));
+        } else {
+            crate::host::retire(texture);
+        }
     }
 }
 
@@ -956,25 +1001,72 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// The most texture threads `LARP_TEX_THREADS` asks for.
+const THREADS_MOST: usize = 8;
+/// The texture threads with `LARP_TEX_AHEAD=1` and no `LARP_TEX_THREADS`.
+const THREADS_AHEAD: usize = 4;
+
+/// `LARP_TEX_THREADS`' value: 1 to [`THREADS_MOST`]; `None` when unset, 0
+/// or not a number.
+fn parse_threads(value: Option<&str>) -> Option<usize> {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0).map(|n| n.min(THREADS_MOST))
+}
+
+/// How many texture threads read the uploads ([`send_late`]):
+/// `LARP_TEX_THREADS=<n>`, else [`THREADS_AHEAD`] with `LARP_TEX_AHEAD=1`,
+/// else one. Each takes the next upload waiting; a burst of placements is
+/// made and read that many at once, ahead of the drain, which otherwise
+/// makes and reads on the send path what the one thread has not reached.
+fn texture_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        parse_threads(std::env::var("LARP_TEX_THREADS").ok().as_deref())
+            .unwrap_or(if crate::texreuse::ahead() { THREADS_AHEAD } else { 1 })
+    })
+}
+
+/// Hands `late` to the texture threads ([`texture_threads`]), started at
+/// the first one. Without a thread the drain reads it.
+///
+/// Several threads read uploads out of their order; that is safe as for
+/// the one thread and the drains together, which already race: each
+/// upload is read once ([`read_late`]'s state), a texture is made once
+/// ([`Hosted::texture`]), and the title leaves the memory a view names as
+/// it is until a release marks it; the drain sends the copies in event
+/// order.
 fn send_late(late: &Arc<Late>) {
     static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+        let receive = Arc::new(Mutex::new(receive));
+        let threads = texture_threads();
+        let mut started = 0;
+        for i in 0..threads {
+            let receive = receive.clone();
+            let work = move || {
+                crate::host::frame_thread();
+                loop {
+                    // The lock is held while this thread waits for the next
+                    // upload, and let go before it reads it.
+                    let next = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(late) = next else { break };
+                    read_late(&late, false);
+                }
+            };
+            let name = if i == 0 { "larp-textures".to_owned() } else { format!("larp-textures-{i}") };
+            match std::thread::Builder::new().name(name).spawn(work) {
+                Ok(_) => started += 1,
+                Err(e) => tracing::warn!("texture events: a texture thread could not be started: {e}"),
             }
         }
+        if started == 0 {
+            tracing::warn!("texture events: no texture thread, the drains read the textures' bytes");
+            return None;
+        }
+        if threads > 1 {
+            tracing::info!(started, "texture events: texture threads (LARP_TEX_THREADS / LARP_TEX_AHEAD)");
+        }
+        Some(Mutex::new(send))
     });
     if let Some(send) = thread {
         let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
@@ -3665,8 +3757,16 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
+        let reading = (crate::slowframe::on() && !unread.is_empty()).then(std::time::Instant::now);
+        // With several texture threads, from the last: the threads go from
+        // the first, and a read one of them is in is waited for. (Each read
+        // stands alone; the copies go in event order all the same.)
+        let last_first = texture_threads() > 1;
+        for i in 0..unread.len() {
+            read_late(&unread[if last_first { unread.len() - 1 - i } else { i }], true);
+        }
+        if let Some(at) = reading {
+            crate::slowframe::made_many(crate::slowframe::Made::DrainRead, unread.len() as u64, 0, at.elapsed());
         }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
@@ -4954,5 +5054,21 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod texture_threads_tests {
+    use super::{THREADS_MOST, parse_threads};
+
+    #[test]
+    fn the_threads_are_one_to_the_most_or_unset() {
+        assert_eq!(parse_threads(None), None);
+        assert_eq!(parse_threads(Some("")), None);
+        assert_eq!(parse_threads(Some("0")), None);
+        assert_eq!(parse_threads(Some("four")), None);
+        assert_eq!(parse_threads(Some(" 4 ")), Some(4));
+        assert_eq!(parse_threads(Some("1")), Some(1));
+        assert_eq!(parse_threads(Some("64")), Some(THREADS_MOST));
     }
 }

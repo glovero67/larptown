@@ -8815,6 +8815,8 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("texture_send");
+        // The kept textures' look at the card's memory, once a frame.
+        crate::texreuse::submission();
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number);
@@ -8879,7 +8881,7 @@ impl Host {
                 .collect();
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
                 .iter()
-                .filter(|(h, _)| h.ready())
+                .filter(|(h, _)| h.resting())
                 .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
                 .collect();
             let to_read: Vec<D3D12_RESOURCE_BARRIER> =
@@ -8974,7 +8976,7 @@ impl Host {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
-            let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            let state = if hosted.resting() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             seen.push(Seen { hosted: hosted.clone(), texture, state });
             Some(seen.len() - 1)
         }
@@ -18461,8 +18463,42 @@ impl Host {
 
     /// A buffer in system memory the CPU maps and shaders read and write,
     /// counted in `pool` (`crate::hostmem`); committed, so zeroed.
+    ///
+    /// `LARP_SHARED_PLACED=1` (off by default): a piece of a heap of ours
+    /// (`crate::heaps`, kept made and touched with `LARP_HEAP_KEEP=1`)
+    /// instead where it fits one, zeroed by the CPU through its mapping
+    /// (write-back memory, microseconds), so zeroed as a committed one is. A
+    /// committed one is a kernel allocation and a mapping, about 0.4 ms on
+    /// RDNA 2: the title's buffers mirrored at first sight came 423 in one
+    /// frame (159 ms of the title's thread) where the card's memory was near
+    /// its target.
     #[track_caller]
     pub(crate) fn shared_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        static PLACED: OnceLock<bool> = OnceLock::new();
+        if *PLACED.get_or_init(|| larp_core::switch::on("LARP_SHARED_PLACED"))
+            && let Some(buffer) = crate::heaps::buffer(
+                &self.device,
+                crate::heaps::Kind::Shared,
+                pool,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+        {
+            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: a live buffer in memory the CPU maps, mapped whole; the
+            // piece is ours until the host destroys the buffer, which no
+            // submission uses yet, and `size` bytes long at least.
+            unsafe {
+                if crate::slowframe::timed(crate::slowframe::Made::Map, 0, || buffer.Map(0, None, Some(&mut data))).is_ok()
+                    && !data.is_null()
+                {
+                    std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize);
+                    note_buffer("shared", &buffer, size);
+                    return Some((buffer, data.cast()));
+                }
+            }
+        }
         crate::made::at("shared buffer", size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);

@@ -22,6 +22,7 @@ mod aftermath;
 mod allocators;
 mod askwhy;
 mod texheap;
+mod texreuse;
 mod barriers;
 mod byteviews;
 mod pix;
