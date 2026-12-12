@@ -1735,6 +1735,76 @@ impl Module {
         binding().unwrap_or(false)
     }
 
+    /// Per instruction: whether it is a `waveReadLaneFirst.i32` whose every use takes it as
+    /// the index of a uniform `createHandleFromHeap`, directly or through a `UMin` with a
+    /// constant that only such indices take: what `Shader::heap_handle` puts ahead of a pixel
+    /// program's heap index on AMD. Such an index is wave-uniform (it comes from the
+    /// console's scalar registers; one that may differ between lanes takes
+    /// `nonUniformIndex` and no first-lane read), so the read in a block that dominates gives
+    /// the same value, and [`Self::merge`] reuses it as a pure value: one read, clamp and
+    /// handle for a slot instead of one in every block that takes it. Whatever lane it
+    /// were, the clamp after it keeps the index in the heap.
+    fn heap_first_lanes(&self) -> Vec<bool> {
+        let n = self.insts.len();
+        let mut marks = vec![false; n];
+        let first_fn = self.funcs.iter().position(|f| f.name == "dx.op.waveReadLaneFirst.i32");
+        let Some(first_fn) = first_fn else {
+            return marks;
+        };
+        let heap_fn = self.funcs.iter().position(|f| f.name == "dx.op.createHandleFromHeap");
+        // Uses of each value; of those, uses as a uniform heap index.
+        let mut uses = vec![0u32; n];
+        let mut index_uses = vec![0u32; n];
+        for blk in &self.blocks {
+            for &u in blk.phis.iter().chain(&blk.body) {
+                let op = &self.insts[u as usize].op;
+                for_each_operand(op, |v| {
+                    if let V::Inst(s) = v {
+                        uses[s as usize] += 1;
+                    }
+                });
+                // (opcode, index, samplerHeap, nonUniformIndex)
+                if let Op::Call(f, args) = op
+                    && Some(*f as usize) == heap_fn
+                    && let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3))
+                    && self.int_k(flag) == Some((1, 0))
+                {
+                    index_uses[index as usize] += 1;
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(s), ..)) = blk.term {
+                uses[s as usize] += 1;
+            }
+        }
+        let only_index = |i: u32| {
+            let i = i as usize;
+            uses[i] > 0 && uses[i] == index_uses[i]
+        };
+        // Uses of each first-lane read as `UMin(read, constant)` that only uniform heap
+        // indices take.
+        let mut clamp_uses = vec![0u32; n];
+        for blk in &self.blocks {
+            for &u in &blk.body {
+                let Op::Call(f, args) = &self.insts[u as usize].op else { continue };
+                if let Some((V::Inst(a), b)) = self.umin_args(*f, args)
+                    && matches!(b, V::Const(_))
+                    && only_index(u)
+                {
+                    clamp_uses[a as usize] += 1;
+                }
+            }
+        }
+        for blk in &self.blocks {
+            for &u in &blk.body {
+                if matches!(&self.insts[u as usize].op, Op::Call(f, _) if *f as usize == first_fn) {
+                    let i = u as usize;
+                    marks[i] = uses[i] > 0 && uses[i] == index_uses[i] + clamp_uses[i];
+                }
+            }
+        }
+        marks
+    }
+
     /// Per instruction: how the handles `createHandleFromHeap` makes with it as their index
     /// take it, [`UNIFORM_INDEX`] and [`NON_UNIFORM_INDEX`] (0: none does).
     ///
@@ -1790,6 +1860,8 @@ impl Module {
             return false;
         }
         let mut index_kinds = self.heap_index_kinds();
+        // First-lane reads of a uniform heap index: reused as pure values (`heap_first_lanes`).
+        let first_lanes = self.heap_first_lanes();
         // Two values that index handles of different kinds stay two (see
         // `heap_index_kinds`); a merge makes the kept one index both kinds.
         let kinds_apart = |kinds: &[u8], i: u32, first: V| {
@@ -2032,7 +2104,8 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(effects, i);
+                let class =
+                    if first_lanes[i as usize] { Effect::Pure } else { self.class(effects, i) };
                 let unchanging = match class {
                     Effect::Pure => passes & REUSE != 0,
                     Effect::Reads => fixed
@@ -5439,6 +5512,93 @@ mod tests {
         // All of one kind: one value.
         let [a, b, c] = three_handle_indices([true, true, true]);
         assert!(a == b && b == c);
+    }
+
+    /// A pixel program's heap handle as `Shader::heap_handle` makes it on AMD (first lane,
+    /// `UMin` to the null slot, handle) from one value in the entry and again in a block the
+    /// entry branches to, after [`REUSE`] and [`FOLD`]: the second handle, and the number of
+    /// first-lane reads left. `other_use`: the second read is also stored; `non_uniform`: the
+    /// second handle is marked `nonUniformIndex`.
+    fn first_lane_handles(other_use: bool, non_uniform: bool) -> (V, V, usize) {
+        let mut m = Module::default();
+        let (i32t, void) = (m.int(32), m.void());
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+        let wave_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(wave_ty);
+        let first = m.function("dx.op.waveReadLaneFirst.i32", wave_ty, Some(Attr::ReadOnly), false);
+        let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(bin_ty);
+        let umin = m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+        let bool_t = m.int(1);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, bool_t, bool_t]);
+        m.ptr(heap_ty);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t, i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+        let (b0, b1, b2) = (m.new_block(), m.new_block(), m.new_block());
+        let (k95, k0, k1, k40, k118, k218, null) =
+            (m.i32(95), m.i32(0), m.i32(1), m.i32(40), m.i32(118), m.i32(218), m.i32(999_999));
+        let no = m.bool(false);
+        let lane = m.call(b0, tid, vec![k95, k0]);
+        let word = m.bin(b0, Bin::LShr, lane, k1);
+        let handle = |m: &mut Module, b: usize, flag: bool| {
+            let read = m.call(b, first, vec![k118, word]);
+            let clamped = m.call(b, umin, vec![k40, read, null]);
+            let flag = m.bool(flag);
+            (read, m.call(b, heap, vec![k218, clamped, no, flag]))
+        };
+        let (_, h0) = handle(&mut m, b0, false);
+        m.call(b0, sink, vec![k0, h0, k0]);
+        let c = m.cmp(b0, pred::EQ, lane, k0);
+        m.terminate(b0, Term::CondBr(c, b1, b2));
+        let (r1, h1) = handle(&mut m, b1, non_uniform);
+        let stored = if other_use { r1 } else { k0 };
+        m.call(b1, sink, vec![k1, h1, stored]);
+        m.terminate(b1, Term::Br(b2));
+        m.terminate(b2, Term::Ret);
+        m.optimise(REUSE | FOLD);
+        let sink_handle = |m: &Module, b: usize| {
+            m.blocks[b]
+                .body
+                .iter()
+                .find_map(|&i| match &m.insts[i as usize].op {
+                    Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.sink" => Some(args[1]),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let reads = m
+            .blocks
+            .iter()
+            .flat_map(|blk| &blk.body)
+            .filter(|&&i| {
+                matches!(&m.insts[i as usize].op, Op::Call(f, _)
+                    if m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32")
+            })
+            .count();
+        (sink_handle(&m, b0), sink_handle(&m, b1), reads)
+    }
+
+    #[test]
+    fn a_uniform_heap_index_read_from_the_first_lane_is_reused_in_the_blocks_below() {
+        // One read, one clamp, one handle for both blocks.
+        let (h0, h1, reads) = first_lane_handles(false, false);
+        assert_eq!(h0, h1);
+        assert_eq!(reads, 1);
+        // A read the program takes for something else stays a wave operation of its block.
+        let (h0, h1, reads) = first_lane_handles(true, false);
+        assert_ne!(h0, h1);
+        assert_eq!(reads, 2);
+        // So does one behind a non-uniform handle (it would not be made, but stays apart).
+        let (h0, h1, reads) = first_lane_handles(false, true);
+        assert_ne!(h0, h1);
+        assert_eq!(reads, 2);
     }
 
     #[test]

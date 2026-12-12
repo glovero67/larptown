@@ -3738,6 +3738,112 @@ mod gpu {
         }
     }
 
+    /// A pixel program on a host whose heap handles read their index from the first lane
+    /// (AMD): the raw view it reads through a table's list clamps its slot to the null slot,
+    /// with no first-lane read. In a pixel program the host compiler makes such a read of a
+    /// scalar a lane mask, a select and a read back, at every handle.
+    #[test]
+    fn a_pixel_programs_list_raw_view_clamps_its_slot_with_no_first_lane_read() {
+        struct Reset(u32, u32);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::set_view_heap_limit(self.0);
+                super::super::set_view_title_limit(self.1);
+                super::super::lower::TEST_HEAP_FIRST_LANE.set(None);
+            }
+        }
+        let _limit_write = VIEW_LIMIT_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        let _reset = Reset(super::super::view_heap_limit(), super::super::view_title_limit());
+        super::super::lower::TEST_HEAP_FIRST_LANE.set(Some(true));
+        // s_load_dwordx4 s[4:7] (table 0, entry 0); s_buffer_load_dword s12, s[4:7], 0;
+        // v_mov_b32 v0, s12; exp mrt0 v0, v0, v0, v0 done vm
+        let mut words: Vec<u32> = vec![s_mov_b32(1, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(4, 0));
+        let s_buffer_load_dword = (0x3Du32 << 26) | (0x08 << 18) | (12 << 6) | (4 >> 1);
+        words.extend_from_slice(&[s_buffer_load_dword, 125u32 << 25]);
+        words.extend_from_slice(&[vop1(0x001, 0, sgpr(12)), 0xF800_180F, 0x0000_0000, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0xf,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let lower_ps = || -> Vec<String> {
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+            let stage_io = io::raise(&p, &native).expect("io");
+            let target = super::super::container::SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            let (lowered, ops) = super::super::shader::recording(|| {
+                lower::lower(&lower::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &stage_io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: vec![target],
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+                .expect("lower")
+            });
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                let mut copy = lowered.dxil.clone();
+                v.validate(&mut copy).expect("pixel list raw view shader must validate");
+            }
+            ops
+        };
+        super::super::set_view_heap_limit(0);
+        super::super::set_view_title_limit(0);
+        let nolim = lower_ps();
+        super::super::set_view_heap_limit(15);
+        super::super::set_view_title_limit(13);
+        let lim = lower_ps();
+        let umins = |ops: &[String]| ops.iter().filter(|o| *o == "binary.i32").count();
+        assert_eq!(umins(&lim), umins(&nolim) + 1, "the list slot clamps: {lim:?}");
+        assert!(
+            !lim.iter().any(|o| o == "waveReadLaneFirst.i32"),
+            "no first-lane read ahead of a list slot's clamp: {lim:?}"
+        );
+    }
+
     #[test]
     fn p4_1_hoisted_mesh_alloc_pure_cone_and_empty_early_return() {
         let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| -> u32 {

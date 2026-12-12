@@ -4526,6 +4526,10 @@ pub fn bvh_fences_enabled() -> bool {
 /// (`0x887A0006`). Limited to pixel shaders (ported from iceboerg00/larp-amd
 /// `5d7f95f`) so compute shaders keep per-lane indices intact.
 pub fn heap_first_lane_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HEAP_FIRST_LANE.get() {
+        return on;
+    }
     heap_first_lane_for(
         host_is_amd(),
         super::on_wine(),
@@ -4664,6 +4668,9 @@ thread_local! {
     /// For tests on this thread: whether the host is NVIDIA's for [`user_zero_wanted`], whatever
     /// [`set_host_nvidia`] said (the stage still decides, as on a real host).
     pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`heap_first_lane_enabled`], whatever the host and
+    /// `LARP_HEAP_FIRST_LANE` say.
+    pub(super) static TEST_HEAP_FIRST_LANE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
@@ -12479,10 +12486,11 @@ impl<'a> Lower<'a> {
 
     /// Emits a descriptor heap handle, omitting the `VIEW_LIMIT` `UMin` clamp
     /// when `!sampler && bounded` (the caller has proved `index <= VIEW_LIMIT`:
-    /// a `ResourceHeap` index already clamped to `view_title_limit() <= VIEW_LIMIT`).
-    /// A slot read from a table's list is never bounded: the list word is read at
-    /// an offset the title computes, and the list view spans the whole scratch
-    /// chunk, so a read past a list yields any 28-bit slot.
+    /// a `ResourceHeap` index already clamped to `view_title_limit() <= VIEW_LIMIT`,
+    /// or a raw view's list slot the caller clamped, [`Self::null_clamped`]).
+    /// A slot read from a table's list is never bounded by itself: the list word is
+    /// read at an offset the title computes, and the list view spans the whole
+    /// scratch chunk, so a read past a list yields any 28-bit slot.
     fn heap_handle(
         &mut self,
         block: usize,
@@ -12743,14 +12751,15 @@ impl<'a> Lower<'a> {
     /// The heap slot of the view handle with `props` that `index`, the
     /// word of `src`, makes, in the current block, together with whether the
     /// slot is already statically bounded to `<= VIEW_LIMIT` (so
-    /// [`Self::heap_handle`] may omit `UMin(slot, VIEW_LIMIT)`): only a
+    /// [`Self::heap_handle`] may omit `UMin(slot, VIEW_LIMIT)`): a
     /// `ResourceHeap` index is; a list word is whatever the title's offset
     /// reads, and keeps the clamp to the null slot.
     ///
     /// A raw handle of a shader view (`props == (11, 0)`) read through a
     /// table's list takes the word either way ([`Self::in_heap`]): the heap
     /// view's slot where bit 31 is set, and otherwise the word with bits
-    /// `28..29` (packed shift) stripped. Every other handle takes the word as
+    /// `28..29` (packed shift) stripped, clamped here ([`Self::null_clamped`],
+    /// so bounded). Every other handle takes the word as
     /// a slot, masking ONLY bits `28..29` (`0xCFFF_FFFF`) while preserving bit
     /// 31 (`CONSTANTS_IN_HEAP` from `CONSTANTS_OTHER_KIND`) and keeping the
     /// `VIEW_LIMIT` `UMin` clamp so bit-31 words always map to `NULL_SLOT`.
@@ -12775,9 +12784,30 @@ impl<'a> Lower<'a> {
             return (index, heap_bounded(self));
         }
         if self.through_tables(src, false) {
-            return (self.in_heap(index).1, false);
+            let slot = self.in_heap(index).1;
+            return (self.null_clamped(slot), true);
         }
         (index, heap_bounded(self))
+    }
+
+    /// `slot`, a raw view's slot from a table's list word, clamped to the null
+    /// slot at the end of the host's view heap, in the current block, as
+    /// [`super::shader::Shader::heap_handle`] clamps but with no first-lane
+    /// read ahead of the clamp. The word is a scalar load's (one address for
+    /// the wave), and in a pixel program AMD's compiler turns that read of a
+    /// scalar into a first-active-lane mask, a select into a vector register
+    /// and a read back, at every handle: several instructions and two vector
+    /// registers where the clamp alone is one scalar `min`. The clamp comes
+    /// first, so whatever lane the compiler reads the index from is in the heap.
+    fn null_clamped(&mut self, slot: V) -> V {
+        let vl = super::shader::view_heap_limit();
+        if vl == 0 {
+            return slot;
+        }
+        let null = self.s.m.i32(vl);
+        let i32t = self.s.t.i32;
+        // (as `dx.op.binary` UMin, as `Shader::heap_handle` clamps)
+        self.s.op(self.cur, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, null])
     }
 
     /// Whether the dwords the descriptor load `inst` at `site` writes are
@@ -12947,7 +12977,8 @@ impl<'a> Lower<'a> {
         let at = self.s.m.select(c, in_heap, offset, zero);
         // (`slot` is a list word's low 28 bits where it is not the heap view's:
         // clamped to the null slot like every other list word, see `listed`.)
-        let h = self.heap_handle(c, slot, false, per_lane, (11, 0), false);
+        let slot = self.null_clamped(slot);
+        let h = self.heap_handle(c, slot, false, per_lane, (11, 0), true);
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
         }
