@@ -3740,16 +3740,18 @@ mod gpu {
 
     /// A pixel program on a host whose heap handles read their index from the first lane
     /// (AMD): the raw view it reads through a table's list clamps its slot to the null slot,
-    /// with no first-lane read. In a pixel program the host compiler makes such a read of a
-    /// scalar a lane mask, a select and a read back, at every handle.
+    /// after the first-lane read (`LARP_LIST_FIRST_LANE`, the default) or with none
+    /// (`LARP_LIST_FIRST_LANE=0`). In a pixel program the host compiler makes such a read of
+    /// a scalar a lane mask, a select and a read back, at every handle.
     #[test]
-    fn a_pixel_programs_list_raw_view_clamps_its_slot_with_no_first_lane_read() {
+    fn a_pixel_programs_list_raw_view_clamps_its_slot_with_or_without_a_first_lane_read() {
         struct Reset(u32, u32);
         impl Drop for Reset {
             fn drop(&mut self) {
                 super::super::set_view_heap_limit(self.0);
                 super::super::set_view_title_limit(self.1);
                 super::super::lower::TEST_HEAP_FIRST_LANE.set(None);
+                super::super::lower::TEST_LIST_FIRST_LANE.set(None);
             }
         }
         let _limit_write = VIEW_LIMIT_LOCK.write().unwrap_or_else(|e| e.into_inner());
@@ -3830,18 +3832,23 @@ mod gpu {
             }
             ops
         };
-        super::super::set_view_heap_limit(0);
-        super::super::set_view_title_limit(0);
-        let nolim = lower_ps();
-        super::super::set_view_heap_limit(15);
-        super::super::set_view_title_limit(13);
-        let lim = lower_ps();
         let umins = |ops: &[String]| ops.iter().filter(|o| *o == "binary.i32").count();
-        assert_eq!(umins(&lim), umins(&nolim) + 1, "the list slot clamps: {lim:?}");
-        assert!(
-            !lim.iter().any(|o| o == "waveReadLaneFirst.i32"),
-            "no first-lane read ahead of a list slot's clamp: {lim:?}"
-        );
+        let reads = |ops: &[String]| ops.iter().filter(|o| *o == "waveReadLaneFirst.i32").count();
+        for first_lane in [true, false] {
+            super::super::lower::TEST_LIST_FIRST_LANE.set(Some(first_lane));
+            super::super::set_view_heap_limit(0);
+            super::super::set_view_title_limit(0);
+            let nolim = lower_ps();
+            super::super::set_view_heap_limit(15);
+            super::super::set_view_title_limit(13);
+            let lim = lower_ps();
+            assert_eq!(umins(&lim), umins(&nolim) + 1, "the list slot clamps: {lim:?}");
+            assert_eq!(
+                reads(&lim),
+                usize::from(first_lane),
+                "a first-lane read ahead of the clamp with the switch alone: {lim:?}"
+            );
+        }
     }
 
     #[test]
