@@ -42,6 +42,13 @@
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
 //!
+//! **`LARP_HEAP_KEEP=1`** (off by default) changes that for the heaps in
+//! the PC's memory (upload, read-back, shared): a thread of the layer's
+//! makes the next one ahead and touches its pages, and an empty one stays
+//! for a minute at least ([`start_keeper`]): no title or submitting thread
+//! makes such a heap or faults in its fresh pages. Three of the four frames
+//! of 300 ms or more in a 2.8 h session fell where such a heap was made.
+//!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
@@ -51,6 +58,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -95,6 +103,11 @@ impl Kind {
 struct Heap {
     heap: ID3D12Heap,
     free: Free,
+    /// `LARP_HEAP_KEEP`: since when every piece is free.
+    empty_since: Option<Instant>,
+    /// `LARP_HEAP_KEEP`: a buffer over the whole heap, kept mapped, through
+    /// which the keeper touched every page (heaps it made ahead only).
+    _touched: Option<ID3D12Resource>,
 }
 
 impl Heap {
@@ -112,6 +125,14 @@ struct Free {
 }
 
 impl Free {
+    /// A new heap of `size` bytes, every piece free.
+    fn all(size: u64) -> Free {
+        Free {
+            pieces: BTreeMap::from([(0, size)]),
+            bytes: size,
+        }
+    }
+
     /// A new heap of `size` bytes whose first piece, `len` bytes at 0, is taken.
     fn first_taken(size: u64, len: u64) -> Free {
         let mut pieces = BTreeMap::new();
@@ -204,6 +225,10 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    if kind != Kind::Card && keep() {
+        static KEEPER: std::sync::Once = std::sync::Once::new();
+        KEEPER.call_once(|| start_keeper(device));
+    }
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -227,7 +252,36 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
-    let desc = D3D12_HEAP_DESC {
+    let mut heap: Option<ID3D12Heap> = None;
+    let made = crate::slowframe::timed(
+        if kind == Kind::Card { crate::slowframe::Made::Heap } else { crate::slowframe::Made::PcHeap },
+        HEAP,
+        // SAFETY: plain creation.
+        || unsafe { device.CreateHeap(&heap_desc(kind), &mut heap) },
+    );
+    let Some(heap) = made.ok().and(heap) else {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        if !pool.refused {
+            pool.refused = true;
+            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        }
+        return None;
+    };
+    made_heap(device, kind, &heap);
+    let made = Heap {
+        heap: heap.clone(),
+        free: Free::first_taken(HEAP, len),
+        empty_since: None,
+        _touched: None,
+    };
+    let number = install(kind, made);
+    Some((heap, number, 0))
+}
+
+/// The description of a heap of `kind`.
+fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
+    D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -242,34 +296,27 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
-        }
-        return None;
-    };
+    }
+}
+
+/// A heap of `kind` just made: counted, its residency and name set.
+#[track_caller]
+fn made_heap(device: &ID3D12Device, kind: Kind, heap: &ID3D12Heap) {
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::residency::set_heap(
         device,
-        &heap,
+        heap,
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
-    crate::host::name(&heap, || "a heap of placed buffers".into());
-    let made = Heap {
-        heap: heap.clone(),
-        free: Free::first_taken(HEAP, len),
-    };
+    crate::host::name(heap, || "a heap of placed buffers".into());
+}
+
+/// `made` in its kind's table, in the first free number: the number.
+fn install(kind: Kind, made: Heap) -> usize {
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
-    let number = match pool.heaps.iter().position(Option::is_none) {
+    match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
             i
@@ -278,8 +325,159 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.push(Some(made));
             pool.heaps.len() - 1
         }
+    }
+}
+
+/// `LARP_HEAP_KEEP=1`: heaps of the PC's memory (upload, read-back, shared)
+/// are made ahead by a thread of their own, their pages touched there, and
+/// kept once empty ([`start_keeper`]). Off by default.
+fn keep() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var("LARP_HEAP_KEEP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// How long an empty heap of the PC's memory is kept with `LARP_HEAP_KEEP`
+/// before it goes, when another empty one stays.
+const KEPT_EMPTY: Duration = Duration::from_secs(60);
+
+/// How often the keeper looks at the heaps.
+const KEEPER_LOOKS: Duration = Duration::from_millis(100);
+
+/// The PC-memory kinds the keeper looks after.
+const KEPT_KINDS: [Kind; 3] = [Kind::Upload, Kind::ReadBack, Kind::Shared];
+
+/// The device, for the keeper's thread.
+struct Device(ID3D12Device);
+// SAFETY: D3D12 devices are free-threaded.
+unsafe impl Send for Device {}
+
+/// Starts the keeper of `LARP_HEAP_KEEP` (once, at the first heap of the
+/// PC's memory asked for): a thread that, every [`KEEPER_LOOKS`], for each
+/// kind that has heaps,
+/// - makes a heap ahead when none of the kind is empty, touches its pages
+///   (one write per 4 KiB through a buffer over the whole heap, kept
+///   mapped) and installs it empty: the next heap the buffers need is
+///   there, made and faulted in, so the threads that take pieces (the
+///   title's, the submitting one) make none and touch no fresh page;
+/// - releases empty heaps that have been empty for [`KEPT_EMPTY`] while
+///   another empty one stays (one spare always kept).
+///
+/// [`put_back`] releases no heap of these kinds then. A heap a take still
+/// has to make itself (the keeper behind) is made as before.
+fn start_keeper(device: &ID3D12Device) {
+    let device = Device(device.clone());
+    let started = std::thread::Builder::new().name("larp-heaps".into()).spawn(move || {
+        let device = device;
+        let mut failed = [false; 4];
+        loop {
+            std::thread::sleep(KEEPER_LOOKS);
+            for kind in KEPT_KINDS {
+                if !failed[kind as usize] && needs_spare(kind) {
+                    failed[kind as usize] = !make_ahead(&device.0, kind);
+                }
+                release_idle(kind);
+            }
+        }
+    });
+    match started {
+        Ok(_) => tracing::info!(
+            "LARP_HEAP_KEEP: heaps of placed buffers in the PC's memory made ahead and touched by larp-heaps, one spare \
+             each kept, empty ones kept {} s",
+            KEPT_EMPTY.as_secs()
+        ),
+        Err(e) => tracing::warn!(error = %e, "LARP_HEAP_KEEP: no keeper thread: heaps are made and released as before"),
+    }
+}
+
+/// Whether `kind` has heaps but none empty (and may still make them).
+fn needs_spare(kind: Kind) -> bool {
+    let pools = pools();
+    let pool = &pools[kind as usize];
+    let mut heaps = pool.heaps.iter().flatten();
+    !pool.refused && heaps.clone().next().is_some() && !heaps.any(Heap::empty)
+}
+
+/// A heap of `kind` made, touched and installed empty by the keeper;
+/// `false` where none could be made (said once; the keeper makes no more of
+/// the kind, takes still try).
+fn make_ahead(device: &ID3D12Device, kind: Kind) -> bool {
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    let made = unsafe { device.CreateHeap(&heap_desc(kind), &mut heap) };
+    let Some(heap) = made.as_ref().ok().and(heap) else {
+        tracing::warn!(error = ?made.err(), kind = kind as usize, "LARP_HEAP_KEEP: no heap made ahead; takes make their own");
+        return false;
     };
-    Some((heap, number, 0))
+    made_heap(device, kind, &heap);
+    let touched = touch(device, kind, &heap);
+    install(kind, Heap { heap, free: Free::all(HEAP), empty_since: Some(Instant::now()), _touched: touched });
+    true
+}
+
+/// A buffer over the whole of `heap`, mapped, with one write per 4 KiB page
+/// made through it: every page faulted in here, not where a piece is first
+/// filled. The buffer is kept (mapped) with the heap; nothing else uses it.
+/// `None` where it cannot be placed or mapped (the heap is kept untouched).
+fn touch(device: &ID3D12Device, kind: Kind, heap: &ID3D12Heap) -> Option<ID3D12Resource> {
+    let state = match kind {
+        Kind::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
+        Kind::ReadBack => D3D12_RESOURCE_STATE_COPY_DEST,
+        Kind::Card | Kind::Shared => D3D12_RESOURCE_STATE_COMMON,
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: HEAP,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    let mut data: *mut c_void = std::ptr::null_mut();
+    // SAFETY: a buffer over a heap of ours that nothing else uses yet,
+    // mapped whole; the writes are within its `HEAP` bytes.
+    unsafe {
+        device.CreatePlacedResource(heap, 0, &desc, state, None, &mut buffer).ok()?;
+        let buffer = buffer?;
+        buffer.Map(0, None, Some(&mut data)).ok()?;
+        if data.is_null() {
+            return None;
+        }
+        let bytes = data.cast::<u8>();
+        for page in (0..HEAP as usize).step_by(4096) {
+            bytes.add(page).write_volatile(0);
+        }
+        Some(buffer)
+    }
+}
+
+/// `LARP_HEAP_KEEP`: the empty heaps of `kind` that have been empty for
+/// [`KEPT_EMPTY`] go, but for the one empty most recently.
+fn release_idle(kind: Kind) {
+    let gone: Vec<Heap> = {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        let empty: Vec<(usize, Instant)> = pool
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| h.as_ref().filter(|h| h.empty()).map(|h| (i, h.empty_since.unwrap_or_else(Instant::now))))
+            .collect();
+        let Some(&(spare, _)) = empty.iter().max_by_key(|&&(_, since)| since) else { return };
+        empty
+            .iter()
+            .filter(|&&(i, since)| i != spare && since.elapsed() >= KEPT_EMPTY)
+            .filter_map(|&(i, _)| pool.heaps[i].take())
+            .collect()
+    };
+    // Dropped outside the lock: the host's release of the heaps.
+    for h in gone {
+        crate::hostmem::heap_of_pieces_gone(kind.place(), HEAP);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(h);
+    }
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -297,6 +495,14 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
+        // `LARP_HEAP_KEEP`: a PC-memory heap stays; the keeper releases
+        // those empty long enough ([`release_idle`]).
+        if kind != Kind::Card as usize && keep() {
+            if h.empty() {
+                h.empty_since = Some(Instant::now());
+            }
+            return;
+        }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
@@ -403,7 +609,9 @@ pub(crate) fn buffer(
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
-    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
+    let placed = crate::slowframe::timed(crate::slowframe::Made::Placed, len, || unsafe {
+        device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made)
+    });
     let Some(buffer) = placed.as_ref().ok().and(made) else {
         give(kind as usize, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();

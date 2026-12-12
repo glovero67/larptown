@@ -7923,7 +7923,9 @@ fn read_backs(list: &HostList) {
         // run; the title's destination holds every row (checked when the
         // copy was recorded).
         unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
+            if crate::slowframe::timed(crate::slowframe::Made::Map, 0, || buffer.Map(0, None, Some(&mut data))).is_ok()
+                && !data.is_null()
+            {
                 let from = data.cast::<u8>().cast_const();
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
@@ -9831,7 +9833,8 @@ impl Host {
         // and finished with; mapped for reading, copied, unmapped with
         // nothing written.
         unsafe {
-            buffer.Map(0, Some(&raw const read), Some(&mut data)).ok()?;
+            crate::slowframe::timed(crate::slowframe::Made::Map, 0, || buffer.Map(0, Some(&raw const read), Some(&mut data)))
+                .ok()?;
             let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
             buffer.Unmap(0, Some(&raw const written));
             Some(bytes)
@@ -11635,6 +11638,7 @@ impl Host {
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
+        crate::submitzones::to(crate::submitzones::Place::Sparse);
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
@@ -14846,7 +14850,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
+        let made = crate::slowframe::timed(crate::slowframe::Made::Committed, size, || unsafe {
             self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -14855,7 +14859,7 @@ impl Host {
                 None,
                 &mut buffer,
             )
-        };
+        });
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
@@ -14887,7 +14891,9 @@ impl Host {
         ) {
             let mut data = std::ptr::null_mut();
             // SAFETY: a live upload buffer, mapped whole.
-            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+            if crate::slowframe::timed(crate::slowframe::Made::Map, 0, || unsafe { buffer.Map(0, None, Some(&mut data)) })
+                .is_ok()
+            {
                 note_buffer("upload", &buffer, size);
                 return Some((buffer, data.cast()));
             }
@@ -14914,8 +14920,8 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
-            self.device
-                .CreateCommittedResource(
+            crate::slowframe::timed(crate::slowframe::Made::Committed, size, || {
+                self.device.CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
@@ -14923,10 +14929,11 @@ impl Host {
                     None,
                     &mut buffer,
                 )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+            })
+            .and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                crate::slowframe::timed(crate::slowframe::Made::Map, 0, || b.Map(0, None, Some(&mut data)))
+            })
         };
         match made {
             Ok(()) => Some((
@@ -18442,7 +18449,9 @@ impl Host {
         ) {
             let mut data = std::ptr::null_mut();
             // SAFETY: a live buffer in memory the CPU maps, mapped whole.
-            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+            if crate::slowframe::timed(crate::slowframe::Made::Map, 0, || unsafe { buffer.Map(0, None, Some(&mut data)) })
+                .is_ok()
+            {
                 return Some((buffer, data.cast()));
             }
         }
@@ -18480,8 +18489,8 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
-            self.device
-                .CreateCommittedResource(
+            crate::slowframe::timed(crate::slowframe::Made::Committed, size, || {
+                self.device.CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
@@ -18489,10 +18498,11 @@ impl Host {
                     None,
                     &mut buffer,
                 )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+            })
+            .and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                crate::slowframe::timed(crate::slowframe::Made::Map, 0, || b.Map(0, None, Some(&mut data)))
+            })
         };
         match made {
             Ok(()) => Some((
@@ -18597,26 +18607,32 @@ impl Host {
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             let created = match kind {
-                Kind::GpuUpload => self.device.CreateCommittedResource(
-                    &reported_heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                ),
+                Kind::GpuUpload => crate::slowframe::timed(crate::slowframe::Made::Committed, size, || {
+                    self.device.CreateCommittedResource(
+                        &reported_heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                }),
                 Kind::Cvv => {
-                    let heap = crate::nvapi::create_cpu_visible_heap(&self.device, size);
+                    let heap = crate::slowframe::timed(crate::slowframe::Made::Heap, size, || {
+                        crate::nvapi::create_cpu_visible_heap(&self.device, size)
+                    });
                     match heap {
                         Ok(heap) => {
-                            let r = self.device.CreatePlacedResource(
-                                &heap,
-                                0,
-                                &desc,
-                                D3D12_RESOURCE_STATE_COMMON,
-                                None,
-                                &mut buffer,
-                            );
+                            let r = crate::slowframe::timed(crate::slowframe::Made::Placed, size, || {
+                                self.device.CreatePlacedResource(
+                                    &heap,
+                                    0,
+                                    &desc,
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                    None,
+                                    &mut buffer,
+                                )
+                            });
                             placed_heap = Some(heap);
                             r
                         }
@@ -18632,7 +18648,7 @@ impl Host {
                         windows::core::GUID::from_u128(0x4f78_1c83_9b0a_4d62_a3f1_28e9_6c0d_5a11);
                     b.SetPrivateDataInterface(&CVV_HEAP_KEY, heap)?;
                 }
-                b.Map(0, None, Some(&mut data))
+                crate::slowframe::timed(crate::slowframe::Made::Map, 0, || b.Map(0, None, Some(&mut data)))
             })
         };
         match made {
@@ -18683,7 +18699,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
+        let made = crate::slowframe::timed(crate::slowframe::Made::Committed, size, || unsafe {
             self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -18692,7 +18708,7 @@ impl Host {
                 None,
                 &mut buffer,
             )
-        };
+        });
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
@@ -18731,22 +18747,26 @@ impl Host {
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {
             if let Some((heap, offset)) = placement {
-                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+                crate::slowframe::timed(crate::slowframe::Made::Placed, size, || {
+                    device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+                })
             } else {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
                 let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                device.CreateCommittedResource3(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_BARRIER_LAYOUT_UNDEFINED,
-                    None,
-                    None,
-                    None,
-                    &mut buffer,
-                ).map(|()| {
+                crate::slowframe::timed(crate::slowframe::Made::Committed, size, || {
+                    device.CreateCommittedResource3(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_BARRIER_LAYOUT_UNDEFINED,
+                        None,
+                        None,
+                        None,
+                        &mut buffer,
+                    )
+                }).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
                         crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
@@ -18788,7 +18808,9 @@ impl Host {
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let made = crate::slowframe::timed(crate::slowframe::Made::Heap, desc.SizeInBytes, || unsafe {
+            self.device.CreateHeap(&desc, &mut heap)
+        });
         let heap = match made.ok().and(heap) {
             Some(heap) => heap,
             None => {
@@ -18823,7 +18845,9 @@ impl Host {
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let made = crate::slowframe::timed(crate::slowframe::Made::Heap, desc.SizeInBytes, || unsafe {
+            self.device.CreateHeap(&desc, &mut heap)
+        });
         match made.as_ref().ok().and(heap) {
             Some(heap) => {
                 crate::hostmem::heap(pool, &heap);
@@ -18878,7 +18902,9 @@ impl Host {
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let made = crate::slowframe::timed(crate::slowframe::Made::Heap, desc.SizeInBytes, || unsafe {
+            self.device.CreateHeap(&desc, &mut heap)
+        });
         let Some(heap) = made.ok().and(heap) else {
             tracing::warn!(size, "host buffers: no heap in card memory the CPU maps for an unordered-access buffer");
             return None;
@@ -18887,7 +18913,12 @@ impl Host {
         let read = D3D12_RANGE::default();
         let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
         // SAFETY: a live buffer in a CPU-visible heap; nothing read back.
-        if unsafe { buffer.Map(0, Some(&raw const read), Some(&mut data)) }.is_err() || data.is_null() {
+        if crate::slowframe::timed(crate::slowframe::Made::Map, 0, || unsafe {
+            buffer.Map(0, Some(&raw const read), Some(&mut data))
+        })
+        .is_err()
+            || data.is_null()
+        {
             tracing::warn!(size, "host buffers: a buffer in card memory the CPU maps could not be mapped");
             return None;
         }
@@ -18921,8 +18952,9 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation in a live heap.
-        let made =
-            unsafe { self.device.CreatePlacedResource(heap, from, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };
+        let made = crate::slowframe::timed(crate::slowframe::Made::Placed, size, || unsafe {
+            self.device.CreatePlacedResource(heap, from, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+        });
         match made {
             Ok(()) => buffer,
             Err(e) => {

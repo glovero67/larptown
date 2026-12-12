@@ -121,6 +121,9 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(BLOCK);
+    // For the slow frames' line: the time, and the heaps' bytes it made.
+    let probe =
+        crate::slowframe::on().then(|| (std::time::Instant::now(), self::bytes().map_or(0, |[heaps, _]| heaps)));
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -136,6 +139,10 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    if let Some((at, heaps)) = probe {
+        let grown = self::bytes().map_or(0, |[now, _]| now.saturating_sub(heaps));
+        crate::slowframe::made(crate::slowframe::Made::Texture, grown, at.elapsed());
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {

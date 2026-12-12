@@ -117,7 +117,9 @@ thread_local! {
 }
 
 /// A call being timed ([`call`]).
-pub(crate) struct Timed(Option<(Call, Instant)>);
+/// With slow frames on, an `Execute`'s process page faults at its start
+/// too (`crate::slowframe::exec_faults`).
+pub(crate) struct Timed(Option<(Call, Instant, Option<u32>)>);
 
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
@@ -130,14 +132,18 @@ pub(crate) fn call(what: Call) -> Timed {
         Call::Execute => happened(Then::Execute),
         _ => {}
     }
-    Timed(Some((what, Instant::now())))
+    let faults = (matches!(what, Call::Execute) && crate::slowframe::on()).then(crate::slowframe::page_faults);
+    Timed(Some((what, Instant::now(), faults)))
 }
 
 impl Drop for Timed {
     fn drop(&mut self) {
-        let Some((what, since)) = self.0 else { return };
+        let Some((what, since, faults)) = self.0 else { return };
         INSIDE.set(false);
         let spent = since.elapsed();
+        if let Some(before) = faults {
+            crate::slowframe::exec_faults(crate::slowframe::page_faults().wrapping_sub(before));
+        }
         crate::slowframe::called(what, spent);
         if !crate::cardzones::times() {
             return;
