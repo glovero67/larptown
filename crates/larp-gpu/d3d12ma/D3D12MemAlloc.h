@@ -1060,6 +1060,9 @@ public:
     void GetSpareHeaps(BOOL* pHas, UINT64* pTaken);
     /// Not in the released 3.3.0 (larp's patch): with `keep`, the pool's empty heaps are not released.
     void SetKeepEmptyHeaps(BOOL keep);
+    /// Not in the released 3.3.0 (larp's patch): the pool's empty heaps released (not its spare, nor
+    /// while empty heaps are kept), and its heaps sorted by free space, fullest first.
+    void DropEmptyHeaps();
 
 protected:
     void ReleaseThis() override;

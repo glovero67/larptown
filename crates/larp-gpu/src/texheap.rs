@@ -67,11 +67,61 @@ unsafe extern "C" {
     fn larp_d3d12ma_spares(heaps: *mut c_void, has: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_best_fit(heaps: *mut c_void, on: i32);
+    fn larp_d3d12ma_drop_empty(heaps: *mut c_void);
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+const BLOCK: u64 = 64 << 20;
+
+/// The size of a heap of the pools ([`BLOCK`]), or `LARP_TEXHEAP_BLOCK_MB`
+/// from 16 MB to 256 MB. Smaller heaps empty sooner, so less free space is
+/// stranded in partly used heaps, for more heap creations; a texture larger
+/// than a heap has one of its own.
+pub(crate) fn block() -> u64 {
+    static LEN: OnceLock<u64> = OnceLock::new();
+    *LEN.get_or_init(|| parse_block(std::env::var("LARP_TEXHEAP_BLOCK_MB").ok().as_deref()))
+}
+
+/// `LARP_TEXHEAP_BLOCK_MB`'s value in bytes, between 16 MB and 256 MB;
+/// [`BLOCK`] when unset or not a number.
+fn parse_block(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(BLOCK, |mb| (mb.min(1 << 10) << 20).clamp(16 << 20, 256 << 20))
+}
+
+/// `LARP_HEAP_TRIM` (`crate::cardmem::heap_trim`): the pools' empty
+/// heaps released and their heaps sorted fullest first, past the target,
+/// at most this often, at a texture's placing.
+const TRIM_EVERY: Duration = Duration::from_secs(1);
+
+/// When the pools were last trimmed, in ms from [`TRIM_START`]; their trims.
+static TRIMMED_AT: AtomicU64 = AtomicU64::new(0);
+static TRIMS: AtomicU64 = AtomicU64::new(0);
+static TRIM_START: OnceLock<std::time::Instant> = OnceLock::new();
+
+/// `LARP_HEAP_TRIM`, past the target: the pools' empty heaps released,
+/// their heaps sorted fullest first, at most every [`TRIM_EVERY`].
+fn trim(allocator: &Allocator) {
+    if !crate::cardmem::trim_now() {
+        return;
+    }
+    let now = TRIM_START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + TRIM_EVERY.as_millis() as u64;
+    let last = TRIMMED_AT.load(Ordering::Relaxed);
+    if now < last + TRIM_EVERY.as_millis() as u64
+        || TRIMMED_AT.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    // SAFETY: the allocator is live for the run.
+    unsafe { larp_d3d12ma_drop_empty(allocator.0) };
+    TRIMS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `LARP_HEAP_TRIM`'s trims of the pools so far.
+pub(crate) fn trims() -> u64 {
+    TRIMS.load(Ordering::Relaxed)
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -93,7 +143,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -104,10 +154,15 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                         unsafe { larp_d3d12ma_keep_empty(allocator.0, 1) };
                         tracing::info!("LARP_TEXHEAP_HOLD: the streamed textures' empty heaps are kept, not released");
                     }
+                    if crate::cardmem::heap_trim() {
+                        // SAFETY: the allocator was just made, no texture placed yet.
+                        unsafe { larp_d3d12ma_best_fit(allocator.0, 1) };
+                        tracing::info!("LARP_HEAP_TRIM: streamed textures placed best-fit; empty heaps released past the target");
+                    }
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block() >> 20
                     );
                     Some(allocator)
                 }
@@ -134,7 +189,10 @@ pub(crate) fn texture(
     start_ahead(allocator);
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved, mut alloc_ns) = (0u64, 0u32, 0u64, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block());
+    if !grow {
+        trim(allocator);
+    }
     // For the slow frames' line: the time, and the heaps' bytes it made.
     let probe =
         crate::slowframe::on().then(|| (std::time::Instant::now(), self::bytes().map_or(0, |[heaps, _]| heaps)));
@@ -255,7 +313,7 @@ fn start_ahead(allocator: &'static Allocator) {
                 } else {
                     for pool in 0..3 {
                         // (Under the target with one more heap: no release follows the making.)
-                        if !crate::cardmem::may_grow(BLOCK) {
+                        if !crate::cardmem::may_grow(block()) {
                             break;
                         }
                         // SAFETY: the allocator is live for the run.
@@ -277,7 +335,7 @@ fn start_ahead(allocator: &'static Allocator) {
         match started {
             Ok(_) => tracing::info!(
                 "LARP_TEXHEAP_AHEAD: a spare heap of {} MB made ahead by larp-texheap for each pool of textures while the budget allows one, released past the target",
-                BLOCK >> 20
+                block() >> 20
             ),
             Err(e) => tracing::warn!(error = %e, "LARP_TEXHEAP_AHEAD: no thread: heaps are made where textures need them"),
         }
@@ -323,4 +381,18 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOCK, parse_block};
+
+    #[test]
+    fn the_block_is_the_default_unless_a_number_and_stays_in_bounds() {
+        assert_eq!(parse_block(None), BLOCK);
+        assert_eq!(parse_block(Some("big")), BLOCK);
+        assert_eq!(parse_block(Some(" 32 ")), 32 << 20);
+        assert_eq!(parse_block(Some("1")), 16 << 20);
+        assert_eq!(parse_block(Some("99999999999")), 256 << 20);
+    }
 }

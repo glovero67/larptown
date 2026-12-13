@@ -42,6 +42,8 @@ struct Heaps {
     UINT64 block;
     // Whether a texture has been placed in each pool.
     std::atomic<bool> used[3];
+    // `LARP_HEAP_TRIM`: pieces taken best-fit (`larp_d3d12ma_best_fit`), set before the first texture.
+    bool best_fit;
 };
 
 static D3D12_HEAP_FLAGS holds(int target) {
@@ -141,11 +143,12 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[p];
         heaps->used[p].store(true, std::memory_order_relaxed);
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        const UINT strategy = heaps->best_fit ? D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY : 0;
+        in.Flags = (D3D12MA::ALLOCATION_FLAGS)((grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE) | strategy);
         const auto at = std::chrono::steady_clock::now();
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            in.Flags = (D3D12MA::ALLOCATION_FLAGS)(D3D12MA::ALLOCATION_FLAG_NONE | strategy);
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
         }
@@ -208,6 +211,18 @@ extern "C" void larp_d3d12ma_keep_empty(Heaps* heaps, BOOL keep) {
 // The pools' spare heaps released.
 extern "C" void larp_d3d12ma_drop_spares(Heaps* heaps) {
     for (D3D12MA::Pool* pool : heaps->pools) pool->DropSpareHeap();
+}
+
+// `LARP_HEAP_TRIM`: with `on`, pieces are taken best-fit (the allocator's least-memory strategy).
+// Called once, before the first texture.
+extern "C" void larp_d3d12ma_best_fit(Heaps* heaps, BOOL on) {
+    heaps->best_fit = on != FALSE;
+}
+
+// `LARP_HEAP_TRIM`: the pools' empty heaps released (not a spare, nor with empty heaps kept), and their
+// heaps sorted fullest first, so the next pieces fill those (larp's patch, `Pool::DropEmptyHeaps`).
+extern "C" void larp_d3d12ma_drop_empty(Heaps* heaps) {
+    for (D3D12MA::Pool* pool : heaps->pools) pool->DropEmptyHeaps();
 }
 
 // The pools' spare heaps there are, and those taken by a texture so far.

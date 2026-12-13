@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 45] = [
+const RUNTIME_ONLY: [&str; 49] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -92,6 +92,10 @@ const RUNTIME_ONLY: [&str; 45] = [
     "LARP_HEAP_HOLD",
     "LARP_TEXHEAP_AHEAD",
     "LARP_TEXHEAP_HOLD",
+    "LARP_TEXHEAP_BLOCK_MB",
+    "LARP_CARD_HEAP_MB",
+    "LARP_HEAP_TRIM",
+    "LARP_VRAM_LINE_S",
     "LARP_ARGS_CHECK",
     "LARP_ARGS_CHECK_INST",
     "LARP_ARGS_CHECK_PRIMS",

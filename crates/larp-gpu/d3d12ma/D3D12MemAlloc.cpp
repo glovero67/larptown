@@ -5882,6 +5882,8 @@ public:
     // an allocation is placed in it; spares taken so far.
     HRESULT MakeSpare();
     void DropSpare();
+    // larp's patch (`Pool::DropEmptyHeaps`).
+    void DropEmpty();
     void GetSpares(BOOL* pHas, UINT64* pTaken);
     void SetKeepEmpty(bool keep);
 private:
@@ -9184,6 +9186,41 @@ void BlockVector::DropSpare()
     D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
 }
 
+void BlockVector::DropEmpty()
+{
+    for (;;)
+    {
+        NormalBlock* pBlockToDelete = NULL;
+        {
+            MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+            if (m_KeepEmpty)
+                return;
+            for (size_t i = 0; i < m_Blocks.size() && m_Blocks.size() > m_MinBlockCount; ++i)
+            {
+                if (m_Blocks[i] != m_Spare && m_Blocks[i]->m_pMetadata->IsEmpty())
+                {
+                    pBlockToDelete = m_Blocks[i];
+                    m_Blocks.remove(i);
+                    break;
+                }
+            }
+            if (pBlockToDelete == NULL)
+            {
+                SortByFreeSize();
+                return;
+            }
+            m_HasEmptyBlock = false;
+            for (size_t i = 0; i < m_Blocks.size(); ++i)
+            {
+                if (m_Blocks[i]->m_pMetadata->IsEmpty())
+                    m_HasEmptyBlock = true;
+            }
+        }
+        HeapEvent(false, pBlockToDelete);
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
+    }
+}
+
 void BlockVector::GetSpares(BOOL* pHas, UINT64* pTaken)
 {
     MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
@@ -10317,6 +10354,11 @@ void Pool::GetSpareHeaps(BOOL* pHas, UINT64* pTaken)
 void Pool::SetKeepEmptyHeaps(BOOL keep)
 {
     m_Pimpl->GetBlockVector()->SetKeepEmpty(keep != FALSE);
+}
+
+void Pool::DropEmptyHeaps()
+{
+    m_Pimpl->GetBlockVector()->DropEmpty();
 }
 
 void Pool::ReleaseThis()

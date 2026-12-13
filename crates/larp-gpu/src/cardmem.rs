@@ -226,6 +226,31 @@ pub(crate) fn last_figures() -> Option<Figures> {
     LOOK.try_lock().ok()?.figures
 }
 
+/// `LARP_HEAP_TRIM=1` (off by default): while the card's use is past the
+/// target, the layer's heaps on the card keep no empty spare: an emptied
+/// heap of placed buffers on the card is released at once
+/// (`crate::heaps`), and the streamed textures' empty heaps are released
+/// and their pools' heaps sorted fullest first about once a second, their
+/// textures placed best-fit (`crate::texheap`). Free space the layer
+/// holds is use by the system's count; this gives it back sooner, for a
+/// heap made again where the use falls.
+pub(crate) fn heap_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_HEAP_TRIM").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("LARP_HEAP_TRIM=1: past the card's target, the layer's empty heaps on the card are released at once");
+        }
+        on
+    })
+}
+
+/// [`heap_trim`] and the use past the target at the last look (no new
+/// look, no lock waited for: callers hold locks of their own).
+pub(crate) fn trim_now() -> bool {
+    heap_trim() && last_figures().is_some_and(|f| f.used > f.target())
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
@@ -409,7 +434,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block()),
             mb(all.saturating_sub(pooled))
         ) + &crate::texheap::ahead().map_or(String::new(), |[made, has, taken, dropped]| {
             format!(
