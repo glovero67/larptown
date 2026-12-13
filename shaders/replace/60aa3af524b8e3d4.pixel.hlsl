@@ -30,6 +30,10 @@
 //   With the select, every light-record read was per lane (the host compiler cannot see the value is uniform):
 //   27 per-lane buffer loads and a per-lane light loop; without it the record is read by s_buffer_load
 //   (11 per-lane loads left, all of them per-pixel data) and the loop is the console's wave-uniform loop.
+// - A raw view's shift is the slot's in t253 (VSHIFT): the translation took the shift packed in bits 28..29
+//   of the table word, which the host strips from a replaced program's table words. Constants whose table
+//   word has bit 31 set are read through the heap view at HEAP_VIEW_SLOT (view_heap_layout.hlsli), not the
+//   offline translation's slot 1; so the file is built for both heap sizes.
 // - The three wave reductions (WaveActiveMin and WaveActiveMax of the cell's first and last slice, 16-bit
 //   values; WaveActiveBitOr of a slice's light bits) are made of WaveActiveAnyTrue ballots, one per bit
 //   (wave_min16, wave_max16, wave_or below): the same values over the same active lanes. The DPP reduction
@@ -49,9 +53,11 @@
 // writes -0 - x, which differ only in a NaN's sign). The ballot reductions are not covered by that check (one
 // lane); they are integer operations whose result does not depend on order.
 
+#include "view_heap_layout.hlsli"
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; }
 ByteAddressBuffer t252 : register(t252, space1);
 ByteAddressBuffer t253 : register(t253, space1);
+uint VSHIFT(uint w) { return t253.Load(min(w & 0x0FFFFFFFu, 2097151u) * 4u); }
 SamplerState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);
 SamplerState s2 : register(s2, space0);
@@ -11634,10 +11640,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
     v31 = uint4(t252.Load(v30), 0, 0, 0);
     v33 = ((int)v31.x < (int)0u);
     v34 = v31.x & 268435455u;
-    v35 = select(v33, 1u, v34);
+    v35 = select(v33, HEAP_VIEW_SLOT, v34);
     v36 = v31.x << 4u;
     v39 = v31.x >> 26u;
-    v40 = v39 & 12u;
+    v40 = VSHIFT(v31.x);
     v41 = select(v33, v36, v40);
     v42 = 76u + v41;
     ByteAddressBuffer r38_2 = ResourceDescriptorHeap[v35];
@@ -11648,10 +11654,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
     v49 = uint4(t252.Load(v48), 0, 0, 0);
     v51 = ((int)v49.x < (int)0u);
     v52 = v49.x & 268435455u;
-    v53 = select(v51, 1u, v52);
+    v53 = select(v51, HEAP_VIEW_SLOT, v52);
     v54 = v49.x << 4u;
     v57 = v49.x >> 26u;
-    v58 = v57 & 12u;
+    v58 = VSHIFT(v49.x);
     v59 = select(v51, v54, v58);
     v60 = 900u + v59;
     ByteAddressBuffer r56_3 = ResourceDescriptorHeap[v53];
@@ -11701,7 +11707,7 @@ PSOut main(noperspective float4 pos : SV_Position) {
     v126 = uint4(t252.Load(v125), 0, 0, 0);
     v128 = ((int)v126.x < (int)0u);
     v129 = v126.x & 268435455u;
-    v130 = select(v128, 1u, v129);
+    v130 = select(v128, HEAP_VIEW_SLOT, v129);
     v131 = v126.x << 4u;
     v132 = select(v128, v131, 0u);
     v135 = v132 + 96u;
@@ -11852,13 +11858,13 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v294 = ((int)v292.x < (int)0u);
         v295 = v292.x << 4u;
         v296 = v292.x >> 26u;
-        v297 = v296 & 12u;
+        v297 = VSHIFT(v292.x);
         v298 = select(v294, v295, v297);
         v299 = v288 + v298;
         v300 = (v299 < v298);
         v301 = select(v300, v288, v299);
         v302 = v292.x & 268435455u;
-        v303 = select(v294, 1u, v302);
+        v303 = select(v294, HEAP_VIEW_SLOT, v302);
         v306 = min(v301, 2147483584u);
         ByteAddressBuffer r305_15 = ResourceDescriptorHeap[v303];
         v307 = uint4(r305_15.Load(v306), 0, 0, 0);
@@ -11892,13 +11898,13 @@ PSOut main(noperspective float4 pos : SV_Position) {
                 v333 = ((int)v331.x < (int)0u);
                 v334 = v331.x << 4u;
                 v335 = v331.x >> 26u;
-                v336 = v335 & 12u;
+                v336 = VSHIFT(v331.x);
                 v337 = select(v333, v334, v336);
                 v338 = v327 + v337;
                 v339 = (v338 < v337);
                 v340 = select(v339, v327, v338);
                 v341 = v331.x & 268435455u;
-                v342 = select(v333, 1u, v341);
+                v342 = select(v333, HEAP_VIEW_SLOT, v341);
                 v345 = min(v340, 2147483584u);
                 ByteAddressBuffer r344_16 = ResourceDescriptorHeap[v342];
                 v346 = uint4(r344_16.Load(v345), 0, 0, 0);
@@ -11929,7 +11935,7 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v371 = uint4(t252.Load(v370), 0, 0, 0);
         v373 = ((int)v371.x < (int)0u);
         v374 = v371.x & 268435455u;
-        v375 = select(v373, 1u, v374);
+        v375 = select(v373, HEAP_VIEW_SLOT, v374);
         v376 = v371.x << 4u;
         v377 = select(v373, v376, 0u);
         v380 = v377 + 2352u;
@@ -12057,7 +12063,7 @@ PSOut main(noperspective float4 pos : SV_Position) {
     v493 = uint4(t252.Load(v492), 0, 0, 0);
     v495 = ((int)v493.x < (int)0u);
     v496 = v493.x & 268435455u;
-    v497 = select(v495, 1u, v496);
+    v497 = select(v495, HEAP_VIEW_SLOT, v496);
     v498 = v493.x << 4u;
     v499 = select(v495, v498, 0u);
     v502 = v499 + 1840u;
@@ -12091,7 +12097,7 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v530 = uint4(t252.Load(v529), 0, 0, 0);
         v532 = ((int)v530.x < (int)0u);
         v533 = v530.x & 268435455u;
-        v534 = select(v532, 1u, v533);
+        v534 = select(v532, HEAP_VIEW_SLOT, v533);
         v535 = v530.x << 4u;
         v536 = select(v532, v535, 0u);
         ByteAddressBuffer r538_26 = ResourceDescriptorHeap[v534];
@@ -12446,10 +12452,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
             v920 = uint4(t252.Load(v919), 0, 0, 0);
             v922 = ((int)v920.x < (int)0u);
             v923 = v920.x & 268435455u;
-            v924 = select(v922, 1u, v923);
+            v924 = select(v922, HEAP_VIEW_SLOT, v923);
             v925 = v920.x << 4u;
             v928 = v920.x >> 26u;
-            v929 = v928 & 12u;
+            v929 = VSHIFT(v920.x);
             v930 = select(v922, v925, v929);
             v931 = 496u + v930;
             ByteAddressBuffer r927_37 = ResourceDescriptorHeap[v924];
@@ -12475,10 +12481,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
                 v948 = uint4(t252.Load(v947), 0, 0, 0);
                 v950 = ((int)v948.x < (int)0u);
                 v951 = v948.x & 268435455u;
-                v952 = select(v950, 1u, v951);
+                v952 = select(v950, HEAP_VIEW_SLOT, v951);
                 v953 = v948.x << 4u;
                 v956 = v948.x >> 26u;
-                v957 = v956 & 12u;
+                v957 = VSHIFT(v948.x);
                 v958 = select(v950, v953, v957);
                 v959 = 348u + v958;
                 ByteAddressBuffer r955_38 = ResourceDescriptorHeap[v952];
@@ -12506,10 +12512,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
                 v978 = uint4(t252.Load(v977), 0, 0, 0);
                 v980 = ((int)v978.x < (int)0u);
                 v981 = v978.x & 268435455u;
-                v982 = select(v980, 1u, v981);
+                v982 = select(v980, HEAP_VIEW_SLOT, v981);
                 v983 = v978.x << 4u;
                 v986 = v978.x >> 26u;
-                v987 = v986 & 12u;
+                v987 = VSHIFT(v978.x);
                 v988 = select(v980, v983, v987);
                 v989 = 344u + v988;
                 ByteAddressBuffer r985_39 = ResourceDescriptorHeap[v982];
@@ -12583,7 +12589,7 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v1056 = uint4(t252.Load(v1055), 0, 0, 0);
         v1058 = ((int)v1056.x < (int)0u);
         v1059 = v1056.x & 268435455u;
-        v1060 = select(v1058, 1u, v1059);
+        v1060 = select(v1058, HEAP_VIEW_SLOT, v1059);
         v1061 = v1056.x << 4u;
         v1062 = select(v1058, v1061, 0u);
         v1065 = v1052 & 4294967292u;
@@ -12893,10 +12899,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v1364 = uint4(t252.Load(v1363), 0, 0, 0);
         v1366 = ((int)v1364.x < (int)0u);
         v1367 = v1364.x & 268435455u;
-        v1368 = select(v1366, 1u, v1367);
+        v1368 = select(v1366, HEAP_VIEW_SLOT, v1367);
         v1369 = v1364.x << 4u;
         v1372 = v1364.x >> 26u;
-        v1373 = v1372 & 12u;
+        v1373 = VSHIFT(v1364.x);
         v1374 = select(v1366, v1369, v1373);
         v1375 = 288u + v1374;
         ByteAddressBuffer r1371_48 = ResourceDescriptorHeap[v1368];
@@ -14051,13 +14057,13 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v2402 = ((int)v2400.x < (int)0u);
         v2403 = v2400.x << 4u;
         v2404 = v2400.x >> 26u;
-        v2405 = v2404 & 12u;
+        v2405 = VSHIFT(v2400.x);
         v2406 = select(v2402, v2403, v2405);
         v2407 = v2396 + v2406;
         v2408 = (v2407 < v2406);
         v2409 = select(v2408, v2396, v2407);
         v2410 = v2400.x & 268435455u;
-        v2411 = select(v2402, 1u, v2410);
+        v2411 = select(v2402, HEAP_VIEW_SLOT, v2410);
         v2414 = min(v2409, 2147483584u);
         ByteAddressBuffer r2413_50 = ResourceDescriptorHeap[v2411];
         v2415 = uint4(r2413_50.Load(v2414), 0, 0, 0);
@@ -14071,13 +14077,13 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v2425 = ((int)v2423.x < (int)0u);
         v2426 = v2423.x << 4u;
         v2427 = v2423.x >> 26u;
-        v2428 = v2427 & 12u;
+        v2428 = VSHIFT(v2423.x);
         v2429 = select(v2425, v2426, v2428);
         v2430 = v2419 + v2429;
         v2431 = (v2430 < v2429);
         v2432 = select(v2431, v2419, v2430);
         v2433 = v2423.x & 268435455u;
-        v2434 = select(v2425, 1u, v2433);
+        v2434 = select(v2425, HEAP_VIEW_SLOT, v2433);
         v2437 = min(v2432, 2147483584u);
         ByteAddressBuffer r2436_51 = ResourceDescriptorHeap[v2434];
         v2438 = uint4(r2436_51.Load(v2437), 0, 0, 0);
@@ -14091,7 +14097,7 @@ PSOut main(noperspective float4 pos : SV_Position) {
             v2447 = uint4(t252.Load(v2446), 0, 0, 0);
             v2449 = ((int)v2447.x < (int)0u);
             v2450 = v2447.x & 268435455u;
-            v2451 = select(v2449, 1u, v2450);
+            v2451 = select(v2449, HEAP_VIEW_SLOT, v2450);
             v2452 = v2447.x << 4u;
             v2453 = select(v2449, v2452, 0u);
             v2456 = v2453 + 480u;
@@ -14110,7 +14116,7 @@ PSOut main(noperspective float4 pos : SV_Position) {
     v2464 = uint4(t252.Load(v2463), 0, 0, 0);
     v2466 = ((int)v2464.x < (int)0u);
     v2467 = v2464.x & 268435455u;
-    v2468 = select(v2466, 1u, v2467);
+    v2468 = select(v2466, HEAP_VIEW_SLOT, v2467);
     v2469 = v2464.x << 4u;
     v2470 = select(v2466, v2469, 0u);
     v2473 = v2470 + 48u;
@@ -14370,7 +14376,7 @@ PSOut main(noperspective float4 pos : SV_Position) {
     v2730 = uint4(t252.Load(v2729), 0, 0, 0);
     v2732 = ((int)v2730.x < (int)0u);
     v2733 = v2730.x & 268435455u;
-    v2734 = select(v2732, 1u, v2733);
+    v2734 = select(v2732, HEAP_VIEW_SLOT, v2733);
     v2735 = v2730.x << 4u;
     v2736 = select(v2732, v2735, 0u);
     v2739 = v2736 + 528u;
@@ -14394,10 +14400,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
     v2766 = uint4(t252.Load(v2765), 0, 0, 0);
     v2768 = ((int)v2766.x < (int)0u);
     v2769 = v2766.x & 268435455u;
-    v2770 = select(v2768, 1u, v2769);
+    v2770 = select(v2768, HEAP_VIEW_SLOT, v2769);
     v2771 = v2766.x << 4u;
     v2774 = v2766.x >> 26u;
-    v2775 = v2774 & 12u;
+    v2775 = VSHIFT(v2766.x);
     v2776 = select(v2768, v2771, v2775);
     v2777 = 580u + v2776;
     ByteAddressBuffer r2773_84 = ResourceDescriptorHeap[v2770];
@@ -15225,10 +15231,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v3624 = uint4(t252.Load(v3623), 0, 0, 0);
         v3626 = ((int)v3624.x < (int)0u);
         v3627 = v3624.x & 268435455u;
-        v3628 = select(v3626, 1u, v3627);
+        v3628 = select(v3626, HEAP_VIEW_SLOT, v3627);
         v3629 = v3624.x << 4u;
         v3632 = v3624.x >> 26u;
-        v3633 = v3632 & 12u;
+        v3633 = VSHIFT(v3624.x);
         v3634 = select(v3626, v3629, v3633);
         v3635 = 272u + v3634;
         ByteAddressBuffer r3631_121 = ResourceDescriptorHeap[v3628];
@@ -15252,10 +15258,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v3660 = uint4(t252.Load(v3659), 0, 0, 0);
         v3662 = ((int)v3660.x < (int)0u);
         v3663 = v3660.x & 268435455u;
-        v3664 = select(v3662, 1u, v3663);
+        v3664 = select(v3662, HEAP_VIEW_SLOT, v3663);
         v3665 = v3660.x << 4u;
         v3668 = v3660.x >> 26u;
-        v3669 = v3668 & 12u;
+        v3669 = VSHIFT(v3660.x);
         v3670 = select(v3662, v3665, v3669);
         v3671 = 84u + v3670;
         ByteAddressBuffer r3667_124 = ResourceDescriptorHeap[v3664];
@@ -15269,10 +15275,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v3680 = uint4(t252.Load(v3679), 0, 0, 0);
         v3682 = ((int)v3680.x < (int)0u);
         v3683 = v3680.x & 268435455u;
-        v3684 = select(v3682, 1u, v3683);
+        v3684 = select(v3682, HEAP_VIEW_SLOT, v3683);
         v3685 = v3680.x << 4u;
         v3688 = v3680.x >> 26u;
-        v3689 = v3688 & 12u;
+        v3689 = VSHIFT(v3680.x);
         v3690 = select(v3682, v3685, v3689);
         v3691 = 8u + v3690;
         ByteAddressBuffer r3687_125 = ResourceDescriptorHeap[v3684];
@@ -17977,10 +17983,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v6336 = uint4(t252.Load(v6335), 0, 0, 0);
         v6338 = ((int)v6336.x < (int)0u);
         v6339 = v6336.x & 268435455u;
-        v6340 = select(v6338, 1u, v6339);
+        v6340 = select(v6338, HEAP_VIEW_SLOT, v6339);
         v6341 = v6336.x << 4u;
         v6344 = v6336.x >> 26u;
-        v6345 = v6344 & 12u;
+        v6345 = VSHIFT(v6336.x);
         v6346 = select(v6338, v6341, v6345);
         v6347 = 84u + v6346;
         ByteAddressBuffer r6343_139 = ResourceDescriptorHeap[v6340];
@@ -17990,10 +17996,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v6352 = uint4(t252.Load(v6351), 0, 0, 0);
         v6354 = ((int)v6352.x < (int)0u);
         v6355 = v6352.x & 268435455u;
-        v6356 = select(v6354, 1u, v6355);
+        v6356 = select(v6354, HEAP_VIEW_SLOT, v6355);
         v6357 = v6352.x << 4u;
         v6360 = v6352.x >> 26u;
-        v6361 = v6360 & 12u;
+        v6361 = VSHIFT(v6352.x);
         v6362 = select(v6354, v6357, v6361);
         v6363 = 272u + v6362;
         ByteAddressBuffer r6359_140 = ResourceDescriptorHeap[v6356];
@@ -18135,10 +18141,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
                             v6481 = uint4(t252.Load(v6480), 0, 0, 0);
                             v6483 = ((int)v6481.x < (int)0u);
                             v6484 = v6481.x & 268435455u;
-                            v6485 = select(v6483, 1u, v6484);
+                            v6485 = select(v6483, HEAP_VIEW_SLOT, v6484);
                             v6486 = v6481.x << 4u;
                             v6489 = v6481.x >> 26u;
-                            v6490 = v6489 & 12u;
+                            v6490 = VSHIFT(v6481.x);
                             v6491 = select(v6483, v6486, v6490);
                             v6492 = v6477 + v6491;
                             v6493 = (v6492 < v6491);
@@ -18510,10 +18516,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
                                     v6826 = uint4(t252.Load(v6825), 0, 0, 0);
                                     v6828 = ((int)v6826.x < (int)0u);
                                     v6829 = v6826.x & 268435455u;
-                                    v6830 = select(v6828, 1u, v6829);
+                                    v6830 = select(v6828, HEAP_VIEW_SLOT, v6829);
                                     v6831 = v6826.x << 4u;
                                     v6834 = v6826.x >> 26u;
-                                    v6835 = v6834 & 12u;
+                                    v6835 = VSHIFT(v6826.x);
                                     v6836 = select(v6828, v6831, v6835);
                                     v6837 = v6820 + v6836;
                                     v6838 = (v6837 < v6836);
@@ -18974,10 +18980,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
                                         v8771 = uint4(t252.Load(v8770), 0, 0, 0);
                                         v8773 = ((int)v8771.x < (int)0u);
                                         v8774 = v8771.x & 268435455u;
-                                        v8775 = select(v8773, 1u, v8774);
+                                        v8775 = select(v8773, HEAP_VIEW_SLOT, v8774);
                                         v8776 = v8771.x << 4u;
                                         v8779 = v8771.x >> 26u;
-                                        v8780 = v8779 & 12u;
+                                        v8780 = VSHIFT(v8771.x);
                                         v8781 = select(v8773, v8776, v8780);
                                         v8782 = v8727 + v8781;
                                         v8783 = (v8782 < v8781);
@@ -20950,10 +20956,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
                                     v9095 = uint4(t252.Load(v9094), 0, 0, 0);
                                     v9097 = ((int)v9095.x < (int)0u);
                                     v9098 = v9095.x & 268435455u;
-                                    v9099 = select(v9097, 1u, v9098);
+                                    v9099 = select(v9097, HEAP_VIEW_SLOT, v9098);
                                     v9100 = v9095.x << 4u;
                                     v9103 = v9095.x >> 26u;
-                                    v9104 = v9103 & 12u;
+                                    v9104 = VSHIFT(v9095.x);
                                     v9105 = select(v9097, v9100, v9104);
                                     v9106 = v9078 + v9105;
                                     v9107 = (v9106 < v9105);
@@ -21162,10 +21168,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
                                         v9294 = uint4(t252.Load(v9293), 0, 0, 0);
                                         v9296 = ((int)v9294.x < (int)0u);
                                         v9297 = v9294.x & 268435455u;
-                                        v9298 = select(v9296, 1u, v9297);
+                                        v9298 = select(v9296, HEAP_VIEW_SLOT, v9297);
                                         v9299 = v9294.x << 4u;
                                         v9302 = v9294.x >> 26u;
-                                        v9303 = v9302 & 12u;
+                                        v9303 = VSHIFT(v9294.x);
                                         v9304 = select(v9296, v9299, v9303);
                                         v9305 = v9291 + v9304;
                                         v9306 = min(v9305, 2147483584u);
@@ -23928,10 +23934,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
     v11849 = uint4(t252.Load(v11848), 0, 0, 0);
     v11851 = ((int)v11849.x < (int)0u);
     v11852 = v11849.x & 268435455u;
-    v11853 = select(v11851, 1u, v11852);
+    v11853 = select(v11851, HEAP_VIEW_SLOT, v11852);
     v11854 = v11849.x << 4u;
     v11857 = v11849.x >> 26u;
-    v11858 = v11857 & 12u;
+    v11858 = VSHIFT(v11849.x);
     v11859 = select(v11851, v11854, v11858);
     ByteAddressBuffer r11856_195 = ResourceDescriptorHeap[v11853];
     v11860 = uint4(r11856_195.Load2(v11859), 0, 0);
@@ -24093,13 +24099,13 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v12029 = ((int)v12027.x < (int)0u);
         v12030 = v12027.x << 4u;
         v12031 = v12027.x >> 26u;
-        v12032 = v12031 & 12u;
+        v12032 = VSHIFT(v12027.x);
         v12033 = select(v12029, v12030, v12032);
         v12034 = v12023 + v12033;
         v12035 = (v12034 < v12033);
         v12036 = select(v12035, v12023, v12034);
         v12037 = v12027.x & 268435455u;
-        v12038 = select(v12029, 1u, v12037);
+        v12038 = select(v12029, HEAP_VIEW_SLOT, v12037);
         v12041 = min(v12036, 2147483584u);
         ByteAddressBuffer r12040_201 = ResourceDescriptorHeap[v12038];
         v12042 = uint4(r12040_201.Load(v12041), 0, 0, 0);
@@ -24113,13 +24119,13 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v12052 = ((int)v12050.x < (int)0u);
         v12053 = v12050.x << 4u;
         v12054 = v12050.x >> 26u;
-        v12055 = v12054 & 12u;
+        v12055 = VSHIFT(v12050.x);
         v12056 = select(v12052, v12053, v12055);
         v12057 = v12046 + v12056;
         v12058 = (v12057 < v12056);
         v12059 = select(v12058, v12046, v12057);
         v12060 = v12050.x & 268435455u;
-        v12061 = select(v12052, 1u, v12060);
+        v12061 = select(v12052, HEAP_VIEW_SLOT, v12060);
         v12064 = min(v12059, 2147483584u);
         ByteAddressBuffer r12063_202 = ResourceDescriptorHeap[v12061];
         v12065 = uint4(r12063_202.Load(v12064), 0, 0, 0);
@@ -24139,10 +24145,10 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v12080 = uint4(t252.Load(v12079), 0, 0, 0);
         v12082 = ((int)v12080.x < (int)0u);
         v12083 = v12080.x & 268435455u;
-        v12084 = select(v12082, 1u, v12083);
+        v12084 = select(v12082, HEAP_VIEW_SLOT, v12083);
         v12085 = v12080.x << 4u;
         v12088 = v12080.x >> 26u;
-        v12089 = v12088 & 12u;
+        v12089 = VSHIFT(v12080.x);
         v12090 = select(v12082, v12085, v12089);
         v12091 = 144u + v12090;
         ByteAddressBuffer r12087_203 = ResourceDescriptorHeap[v12084];
@@ -24369,13 +24375,13 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v12309 = ((int)v12307.x < (int)0u);
         v12310 = v12307.x << 4u;
         v12311 = v12307.x >> 26u;
-        v12312 = v12311 & 12u;
+        v12312 = VSHIFT(v12307.x);
         v12313 = select(v12309, v12310, v12312);
         v12314 = v12303 + v12313;
         v12315 = (v12314 < v12313);
         v12316 = select(v12315, v12303, v12314);
         v12317 = v12307.x & 268435455u;
-        v12318 = select(v12309, 1u, v12317);
+        v12318 = select(v12309, HEAP_VIEW_SLOT, v12317);
         v12321 = min(v12316, 2147483584u);
         ByteAddressBuffer r12320_211 = ResourceDescriptorHeap[v12318];
         v12322 = uint4(r12320_211.Load(v12321), 0, 0, 0);
@@ -24394,13 +24400,13 @@ PSOut main(noperspective float4 pos : SV_Position) {
         v12337 = ((int)v12335.x < (int)0u);
         v12338 = v12335.x << 4u;
         v12339 = v12335.x >> 26u;
-        v12340 = v12339 & 12u;
+        v12340 = VSHIFT(v12335.x);
         v12341 = select(v12337, v12338, v12340);
         v12342 = v12331 + v12341;
         v12343 = (v12342 < v12341);
         v12344 = select(v12343, v12331, v12342);
         v12345 = v12335.x & 268435455u;
-        v12346 = select(v12337, 1u, v12345);
+        v12346 = select(v12337, HEAP_VIEW_SLOT, v12345);
         v12349 = min(v12344, 2147483584u);
         ByteAddressBuffer r12348_213 = ResourceDescriptorHeap[v12346];
         v12350 = uint4(r12348_213.Load(v12349), 0, 0, 0);
