@@ -1549,7 +1549,15 @@ impl Drop for Shadow {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
         } else if self.fed {
-            // Not among the copies of memory the GPU owns.
+            // Not among the copies of memory the GPU owns. Said with its
+            // heap's addresses, as at its making ([`Shadow::fed_copy`]).
+            tracing::info!(
+                "fed heap released: title {:#x}+{:#x}, host heap {:#x}..{:#x}",
+                self.start,
+                self.len,
+                self.gpu - LEAD,
+                self.gpu + self.len.next_multiple_of(1 << 16)
+            );
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
@@ -2226,6 +2234,10 @@ impl Shadow {
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        // The heap too: a page fault in its lead (below the buffer) names
+        // only the heap. Said once a heap, with its addresses.
+        crate::host::name(&heap, || format!("the title's graphics heap {start:#x}+{len:#x}, its host heap at {:#x}", gpu - LEAD));
+        tracing::info!("fed heap made: title {start:#x}+{len:#x}, host heap {:#x}..{:#x}", gpu - LEAD, gpu + size);
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;

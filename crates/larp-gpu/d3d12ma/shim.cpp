@@ -1,5 +1,6 @@
 // The layer's use of D3D12 Memory Allocator (D3D12MemAlloc.h, D3D12MemAlloc.cpp: AMD's, v3.3.0, as
-// released; LICENSE.txt, NOTICES.txt), as C functions for `larp_gpu::texheap`.
+// released but for the pools' spare heaps, marked "larp's patch"; LICENSE.txt, NOTICES.txt), as C
+// functions for `larp_gpu::texheap`.
 //
 // A texture is placed in a piece of a heap of one of three pools of the allocator's: by what the heap
 // may hold (textures that are targets, and those that are not: as the lowest heap tier wants them),
@@ -22,10 +23,12 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 //
-// A pool may keep a reserve (`larp_d3d12ma_reserve`): a heap made ahead on another thread, held as
-// one piece of its whole size. A texture that finds no room in the pool's heaps lets the reserve go
-// and is placed in its heap, instead of a heap made on the texture's thread.
+// A pool may keep a spare heap (`larp_d3d12ma_spare`): made ahead on another thread with the pool's
+// lock not held (`Pool::MakeSpareHeap`, larp's patch of the allocator), and kept empty, out of the
+// allocator's rule for empty heaps, until a texture that finds no room in the other heaps is placed
+// in it. A texture so finds a heap there is, never one made on its own thread.
 #include <atomic>
+#include <chrono>
 
 #include "D3D12MemAlloc.h"
 
@@ -37,8 +40,7 @@ struct Heaps {
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[3];
     UINT64 block;
-    // Each pool's reserve, if it has one, and whether a texture has been placed in it.
-    std::atomic<D3D12MA::Allocation*> reserve[3];
+    // Whether a texture has been placed in each pool.
     std::atomic<bool> used[3];
 };
 
@@ -63,6 +65,10 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block;
         hr = made->allocator->CreatePool(&pool, &made->pools[i]);
+        // The name each heap of the pool is given (larp's patch), for a device-removal report.
+        static const wchar_t* const NAMES[3] = {L"streamed textures' heap (no targets)", L"streamed textures' heap (targets)",
+                                                L"streamed textures' heap (on 4 KiB)"};
+        if (SUCCEEDED(hr)) made->pools[i]->SetName(NAMES[i]);
     }
     if (FAILED(hr)) {
         for (D3D12MA::Pool* pool : made->pools)
@@ -117,7 +123,7 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
 // `larp_d3d12ma_texture`'s, without the 4.
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
-                     ID3D12Resource** texture, UINT32* how) {
+                     ID3D12Resource** texture, UINT32* how, UINT64* alloc_ns) {
     *texture = nullptr;
     *how = 0;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
@@ -135,24 +141,15 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[p];
         heaps->used[p].store(true, std::memory_order_relaxed);
-        // With a reserve, the heaps there are first, then the reserve's heap, before one is made.
-        const bool reserved = heaps->reserve[p].load(std::memory_order_acquire) != nullptr;
-        in.Flags = grow && !reserved ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        const auto at = std::chrono::steady_clock::now();
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
-        if (FAILED(hr) && reserved) {
-            if (D3D12MA::Allocation* reserve = heaps->reserve[p].exchange(nullptr, std::memory_order_acq_rel)) {
-                // Its heap is empty now and stays, as the pool's one empty heap (the allocator
-                // releases it at once only over the system's budget or beside another empty one).
-                reserve->Release();
-                *how |= 8;
-                hr = heaps->allocator->AllocateMemory(&in, info, &piece);
-            }
-        }
-        if (FAILED(hr) && in.Flags == D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE) {
+        if (FAILED(hr) && !grow) {
             in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
-            if (!grow) *how |= 1;
+            *how = 1;
         }
+        *alloc_ns += (UINT64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - at).count();
     }
     if (FAILED(hr)) return hr;
     hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
@@ -168,24 +165,24 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 
 // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
 // `grow` its pool may make a heap for it; without, it is placed in the heaps there are, and only
-// where none has room is a heap made all the same (`how` 1: the texture is needed; 8 is added where
-// the pool's reserve was let go for it). A texture
+// where none has room is a heap made all the same (`how` 1: the texture is needed). A texture
 // larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
 // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
 // device said it places on 4 KiB and then does not is placed at the default alignment.
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                                            D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
-                                           UINT64* bytes, UINT32* how, UINT64* saved) {
+                                           UINT64* bytes, UINT32* how, UINT64* saved, UINT64* alloc_ns) {
     *texture = nullptr;
     *how = 0;
     *saved = 0;
+    *alloc_ns = 0;
     D3D12_RESOURCE_DESC desc = *asked;
     const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     if (on_4k(device, &desc, &info)) {
         *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how, alloc_ns))) {
             *how += 4;
             *saved = whole.SizeInBytes - info.SizeInBytes;
             return S_OK;
@@ -193,24 +190,37 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
         desc.Alignment = 0;
     }
     *bytes = whole.SizeInBytes;
-    return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+    return place(heaps, device, &desc, &whole, false, state, grow, texture, how, alloc_ns);
 }
 
-// A reserve made for pool `p` (0 to 2, as `Heaps::pools`): a heap of the pool's, made here unless
-// one is empty, taken whole. S_FALSE where the pool has one or no texture was placed in it yet.
-extern "C" HRESULT larp_d3d12ma_reserve(Heaps* heaps, UINT32 p) {
-    if (p >= 3 || !heaps->used[p].load(std::memory_order_relaxed) ||
-        heaps->reserve[p].load(std::memory_order_acquire) != nullptr)
-        return S_FALSE;
-    D3D12MA::ALLOCATION_DESC in = {};
-    in.CustomPool = heaps->pools[p];
-    const D3D12_RESOURCE_ALLOCATION_INFO info = { heaps->block, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT };
-    D3D12MA::Allocation* piece = nullptr;
-    const HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
-    if (FAILED(hr)) return hr;
-    D3D12MA::Allocation* none = nullptr;
-    if (!heaps->reserve[p].compare_exchange_strong(none, piece, std::memory_order_acq_rel)) piece->Release();
-    return S_OK;
+// A spare heap made for pool `p` (0 to 2, as `Heaps::pools`), on the caller's thread: S_FALSE where
+// it has one or no texture was placed in it yet.
+extern "C" HRESULT larp_d3d12ma_spare(Heaps* heaps, UINT32 p) {
+    if (p >= 3 || !heaps->used[p].load(std::memory_order_relaxed)) return S_FALSE;
+    return heaps->pools[p]->MakeSpareHeap();
+}
+
+// With `keep`, the pools' empty heaps are kept, not released (larp's patch).
+extern "C" void larp_d3d12ma_keep_empty(Heaps* heaps, BOOL keep) {
+    for (D3D12MA::Pool* pool : heaps->pools) pool->SetKeepEmptyHeaps(keep);
+}
+
+// The pools' spare heaps released.
+extern "C" void larp_d3d12ma_drop_spares(Heaps* heaps) {
+    for (D3D12MA::Pool* pool : heaps->pools) pool->DropSpareHeap();
+}
+
+// The pools' spare heaps there are, and those taken by a texture so far.
+extern "C" void larp_d3d12ma_spares(Heaps* heaps, UINT64* has, UINT64* taken) {
+    *has = 0;
+    *taken = 0;
+    for (D3D12MA::Pool* pool : heaps->pools) {
+        BOOL h = FALSE;
+        UINT64 t = 0;
+        pool->GetSpareHeaps(&h, &t);
+        *has += h ? 1 : 0;
+        *taken += t;
+    }
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the

@@ -411,8 +411,10 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
             mb(crate::texheap::BLOCK),
             mb(all.saturating_sub(pooled))
-        ) + &crate::texheap::ahead().map_or(String::new(), |[made, used]| {
-            format!(" (LARP_TEXHEAP_AHEAD: {made} made ahead, {used} taken by a texture so far)")
+        ) + &crate::texheap::ahead().map_or(String::new(), |[made, has, taken, dropped]| {
+            format!(
+                " (LARP_TEXHEAP_AHEAD: {made} spare heaps made ahead, {has} there, {taken} taken by a texture, {dropped} \n                 released past the target, so far)"
+            )
         })
     });
     format!(

@@ -40,7 +40,8 @@
 //! one's number is taken by the next heap made. Releasing is safe once every
 //! piece is free: a buffer's piece is given back when the host destroys the
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
-//! submission may use it. Heaps of the card's memory the CPU maps, and with
+//! submission may use it. Heaps of the card's memory the CPU maps (unless
+//! `LARP_HEAP_HOLD=0`), and with
 //! `LARP_HEAP_HOLD=1` those of the PC's memory, are never released
 //! ([`held`]).
 //!
@@ -122,6 +123,8 @@ struct Heap {
     free: Free,
     /// `LARP_HEAP_KEEP`: since when every piece is free.
     empty_since: Option<Instant>,
+    /// The GPU address of its start (0 where unknown): said at its release.
+    va: u64,
 }
 
 impl Heap {
@@ -329,11 +332,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    made_heap(device, kind, &heap);
+    let va = made_heap(device, kind, &heap);
     let made = Heap {
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
         empty_since: None,
+        va,
     };
     let number = install(kind, made);
     // (Its waiters look again now.)
@@ -402,9 +406,11 @@ fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
     }
 }
 
-/// A heap of `kind` just made: counted, its residency and name set.
+/// A heap of `kind` just made: counted, its residency and name set, and
+/// said with its GPU addresses (once a heap: a page fault's address then
+/// has an owner). Its address (0 where unknown).
 #[track_caller]
-fn made_heap(device: &ID3D12Device, kind: Kind, heap: &ID3D12Heap) {
+fn made_heap(device: &ID3D12Device, kind: Kind, heap: &ID3D12Heap) -> u64 {
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::residency::set_heap(
@@ -417,7 +423,36 @@ fn made_heap(device: &ID3D12Device, kind: Kind, heap: &ID3D12Heap) {
             _ => crate::residency::Priority::Low,
         },
     );
-    crate::host::name(heap, || "a heap of placed buffers".into());
+    let va = heap_va(device, kind, heap).unwrap_or(0);
+    crate::host::name(heap, || format!("a heap of placed buffers, kind {} at {va:#x}", kind as usize));
+    tracing::info!(kind = kind as usize, "heap of placed buffers made: {va:#x}..{:#x}", va + HEAP);
+    va
+}
+
+/// The GPU address of `heap`'s start: that of a buffer placed at 0 for it
+/// and let go.
+fn heap_va(device: &ID3D12Device, kind: Kind, heap: &ID3D12Heap) -> Option<u64> {
+    let state = match kind {
+        Kind::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
+        Kind::ReadBack => D3D12_RESOURCE_STATE_COPY_DEST,
+        Kind::Card | Kind::Shared | Kind::Mapped => D3D12_RESOURCE_STATE_COMMON,
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: STEP,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: a buffer at the start of a heap of ours, queried and dropped.
+    unsafe {
+        device.CreatePlacedResource(heap, 0, &desc, state, None, &mut buffer).ok()?;
+        Some(buffer?.GetGPUVirtualAddress())
+    }
 }
 
 /// `made` in its kind's table, in the first free number: the number.
@@ -446,25 +481,39 @@ fn keep() -> bool {
 }
 
 /// Whether empty heaps of `kind` stay for the run, never released: those of
-/// the card's memory the CPU maps always (`LARP_MAPPED_PLACED`), and with
-/// `LARP_HEAP_HOLD=1` (opt-in) those of the PC's memory too. A heap released
+/// the card's memory the CPU maps (`LARP_MAPPED_PLACED`), and with
+/// `LARP_HEAP_HOLD=1` (opt-in) those of the PC's memory too;
+/// `LARP_HEAP_HOLD=0` holds none, as before (for a probe). A heap released
 /// whole leaves 128 MB unmapped, where a late read of an address in it
 /// faults; a piece of a heap that stays, taken again, only holds other
 /// bytes. Their creations are what placing saves (the card-mapped copies of
 /// a world load: 2,844 committed buffers in one 1.7 s frame), and holding
 /// them costs the heaps of the largest use, no more.
 fn held(kind: usize) -> bool {
-    static HOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let hold = || {
-        *HOLD.get_or_init(|| {
-            let on = larp_core::switch::on("LARP_HEAP_HOLD");
-            if on {
-                tracing::info!("LARP_HEAP_HOLD: empty heaps of placed buffers in the PC's memory stay for the run");
-            }
-            on
-        })
-    };
-    kind == Kind::Mapped as usize || (kind != Kind::Card as usize && hold())
+    static HOLD: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let hold = *HOLD.get_or_init(|| {
+        let hold = match std::env::var("LARP_HEAP_HOLD").as_deref().map(str::trim) {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        };
+        match hold {
+            Some(true) => tracing::info!("LARP_HEAP_HOLD=1: empty heaps of placed buffers in the PC's memory stay for the run"),
+            Some(false) => tracing::info!("LARP_HEAP_HOLD=0: empty heaps of the card's memory the CPU maps are released as before"),
+            None => {}
+        }
+        hold
+    });
+    held_by(hold, kind)
+}
+
+/// [`held`] for the switch's word `hold` (`None` where it is not given).
+fn held_by(hold: Option<bool>, kind: usize) -> bool {
+    match hold {
+        Some(true) => kind != Kind::Card as usize,
+        Some(false) => false,
+        None => kind == Kind::Mapped as usize,
+    }
 }
 
 /// How long an empty heap of a kept kind is kept with `LARP_HEAP_KEEP`
@@ -677,9 +726,9 @@ fn make_ahead(device: &ID3D12Device, kind: Kind) -> bool {
         tracing::warn!(error = ?made.err(), kind = kind as usize, "LARP_HEAP_KEEP: no heap made ahead; takes make their own");
         return false;
     };
-    made_heap(device, kind, &heap);
+    let va = made_heap(device, kind, &heap);
     let _ = touch(device, kind, &heap);
-    install(kind, Heap { heap, free: Free::all(HEAP), empty_since: Some(Instant::now()) });
+    install(kind, Heap { heap, free: Free::all(HEAP), empty_since: Some(Instant::now()), va });
     drop(making);
     true
 }
@@ -761,6 +810,7 @@ fn release_idle(kind: Kind) {
     };
     // Dropped outside the lock: the host's release of the heaps.
     for h in gone {
+        tracing::info!(kind = kind as usize, "heap of placed buffers released: {:#x}..{:#x}", h.va, h.va + HEAP);
         crate::hostmem::heap_of_pieces_gone(kind.place(), HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
@@ -805,6 +855,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         } else {
             crate::hostmem::Place::Pc
         };
+        tracing::info!(kind, "heap of placed buffers released: {:#x}..{:#x}", h.va, h.va + HEAP);
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
@@ -1066,6 +1117,14 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_heaps_are_held_unless_the_switch_says_none() {
+        let all = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::Mapped].map(|k| k as usize);
+        assert_eq!(all.map(|k| held_by(None, k)), [false, false, false, false, true]);
+        assert_eq!(all.map(|k| held_by(Some(true), k)), [false, true, true, true, true]);
+        assert_eq!(all.map(|k| held_by(Some(false), k)), [false; 5]);
+    }
 
     #[test]
     fn a_piece_is_whole_steps_up_to_the_largest() {

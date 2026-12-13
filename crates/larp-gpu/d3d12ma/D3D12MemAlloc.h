@@ -1049,6 +1049,18 @@ public:
     */
     HRESULT BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext);
 
+    /** rief Not in the released 3.3.0 (larp's patch): a heap of the pool's block size made ahead, the
+    pool's lock held only to add it, not while the heap is made. It stays empty, not released by the
+    pool's rule for empty heaps, until an allocation is placed in it. `S_FALSE` where the pool has one.
+    */
+    HRESULT MakeSpareHeap();
+    /// Not in the released 3.3.0 (larp's patch): the pool's spare heap released, if it has one.
+    void DropSpareHeap();
+    /// Not in the released 3.3.0 (larp's patch): whether the pool has a spare heap, and how many were taken.
+    void GetSpareHeaps(BOOL* pHas, UINT64* pTaken);
+    /// Not in the released 3.3.0 (larp's patch): with `keep`, the pool's empty heaps are not released.
+    void SetKeepEmptyHeaps(BOOL keep);
+
 protected:
     void ReleaseThis() override;
 
