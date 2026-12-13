@@ -39,9 +39,12 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+use windows::Win32::Foundation::S_OK;
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
@@ -57,6 +60,7 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_reserve(heaps: *mut c_void, pool: u32) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
@@ -118,6 +122,7 @@ pub(crate) fn texture(
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
     let allocator = allocator(host)?;
+    start_ahead(allocator);
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(BLOCK);
@@ -159,6 +164,12 @@ pub(crate) fn texture(
         });
         return None;
     }
+    if how & 8 != 0 {
+        AHEAD[1].fetch_add(1, Ordering::Relaxed);
+        if let Some(ahead) = AHEAD_THREAD.get() {
+            ahead.unpark();
+        }
+    }
     match how & 3 {
         1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
         2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
@@ -176,6 +187,73 @@ pub(crate) fn texture(
     // one alone against.
     crate::texreuse::fresh(&texture);
     Some(texture)
+}
+
+/// `LARP_TEXHEAP_AHEAD=1` (opt-in): each pool a texture was placed in keeps
+/// a heap made ahead by the thread larp-texheap, held whole as a reserve
+/// (`d3d12ma/shim.cpp`). A texture that finds no room in the pool's heaps
+/// is placed in the reserve's heap, and the thread makes the next: no heap
+/// is made on a texture's thread. Such a creation took 100 to 123 ms at
+/// times in a drive at 11.5-12 GB of the card's memory, a frame of 177 to
+/// 209 ms each. A reserve is made while the budget allows a heap
+/// (`crate::cardmem::may_grow`), so at most three heaps of [`BLOCK`] are
+/// held so.
+fn ahead_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_TEXHEAP_AHEAD"))
+}
+
+/// `LARP_TEXHEAP_AHEAD`: reserves made, and let go for a texture.
+static AHEAD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The thread that makes the reserves, woken when one is let go.
+static AHEAD_THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
+
+fn start_ahead(allocator: &'static Allocator) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if !ahead_wanted() {
+        return;
+    }
+    STARTED.call_once(|| {
+        let started = std::thread::Builder::new().name("larp-texheap".into()).spawn(move || {
+            let mut said = false;
+            loop {
+                let mut wait = Duration::from_millis(100);
+                for pool in 0..3 {
+                    if !crate::cardmem::may_grow(BLOCK) {
+                        break;
+                    }
+                    // SAFETY: the allocator is live for the run.
+                    let made = unsafe { larp_d3d12ma_reserve(allocator.0, pool) };
+                    if made == S_OK {
+                        AHEAD[0].fetch_add(1, Ordering::Relaxed);
+                    } else if made.is_err() {
+                        if !said {
+                            said = true;
+                            tracing::warn!(error = %windows::core::Error::from(made), "LARP_TEXHEAP_AHEAD: no heap made ahead (said once); tried again each second");
+                        }
+                        wait = Duration::from_secs(1);
+                    }
+                }
+                std::thread::park_timeout(wait);
+            }
+        });
+        match started {
+            Ok(handle) => {
+                let _ = AHEAD_THREAD.set(handle.thread().clone());
+                tracing::info!(
+                    "LARP_TEXHEAP_AHEAD: a heap of {} MB made ahead by larp-texheap for each pool of textures, while the budget allows one",
+                    BLOCK >> 20
+                );
+            }
+            Err(e) => tracing::warn!(error = %e, "LARP_TEXHEAP_AHEAD: no thread: heaps are made where textures need them"),
+        }
+    });
+}
+
+/// `LARP_TEXHEAP_AHEAD`: the reserves made and let go so far; `None` when off.
+pub(crate) fn ahead() -> Option<[u64; 2]> {
+    ahead_wanted().then(|| AHEAD.each_ref().map(|n| n.load(Ordering::Relaxed)))
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken

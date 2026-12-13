@@ -411,7 +411,9 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
             mb(crate::texheap::BLOCK),
             mb(all.saturating_sub(pooled))
-        )
+        ) + &crate::texheap::ahead().map_or(String::new(), |[made, used]| {
+            format!(" (LARP_TEXHEAP_AHEAD: {made} made ahead, {used} taken by a texture so far)")
+        })
     });
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \

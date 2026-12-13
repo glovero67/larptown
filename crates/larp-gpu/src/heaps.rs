@@ -40,7 +40,9 @@
 //! one's number is taken by the next heap made. Releasing is safe once every
 //! piece is free: a buffer's piece is given back when the host destroys the
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
-//! submission may use it.
+//! submission may use it. Heaps of the card's memory the CPU maps, and with
+//! `LARP_HEAP_HOLD=1` those of the PC's memory, are never released
+//! ([`held`]).
 //!
 //! **`LARP_HEAP_KEEP=1`** (off by default) changes that for the heaps in
 //! the PC's memory (upload, read-back, shared) and the card's memory the CPU
@@ -443,6 +445,28 @@ fn keep() -> bool {
     *KEEP.get_or_init(|| std::env::var("LARP_HEAP_KEEP").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Whether empty heaps of `kind` stay for the run, never released: those of
+/// the card's memory the CPU maps always (`LARP_MAPPED_PLACED`), and with
+/// `LARP_HEAP_HOLD=1` (opt-in) those of the PC's memory too. A heap released
+/// whole leaves 128 MB unmapped, where a late read of an address in it
+/// faults; a piece of a heap that stays, taken again, only holds other
+/// bytes. Their creations are what placing saves (the card-mapped copies of
+/// a world load: 2,844 committed buffers in one 1.7 s frame), and holding
+/// them costs the heaps of the largest use, no more.
+fn held(kind: usize) -> bool {
+    static HOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let hold = || {
+        *HOLD.get_or_init(|| {
+            let on = larp_core::switch::on("LARP_HEAP_HOLD");
+            if on {
+                tracing::info!("LARP_HEAP_HOLD: empty heaps of placed buffers in the PC's memory stay for the run");
+            }
+            on
+        })
+    };
+    kind == Kind::Mapped as usize || (kind != Kind::Card as usize && hold())
+}
+
 /// How long an empty heap of a kept kind is kept with `LARP_HEAP_KEEP`
 /// before it goes, when another empty one stays.
 const KEPT_EMPTY: Duration = Duration::from_secs(60);
@@ -469,8 +493,11 @@ static RAISED_AT: Mutex<[Option<Instant>; KINDS]> = Mutex::new([None; KINDS]);
 /// How long a kind's spares stay raised with no take outrunning them or
 /// coming near to ([`near_miss`]). A take of upload memory that found no
 /// spare made its 128 MB heap on the submitting thread in 190 ms; a minute
-/// after, the raised spare had gone again.
-const QUIET: Duration = Duration::from_secs(300);
+/// after, the raised spare had gone again. At 300 s the raise of a 40-minute
+/// drive went 5 min after it was made, and 6 and 26 min later a take waited
+/// 116 and 619 ms (three takes) for the one spare being made again: an hour.
+/// An extra spare is 128 MB of the PC's memory.
+const QUIET: Duration = Duration::from_secs(3600);
 
 /// Whether a take that left `empty` empty heaps of a kind with `spares`
 /// used one of the spares raised past the first: the raise was needed, and
@@ -717,6 +744,9 @@ fn idle(empty: &[(usize, Instant)], keep: usize, now: Instant) -> Vec<usize> {
 /// `LARP_HEAP_KEEP`: the empty heaps of `kind` that have been empty for
 /// [`KEPT_EMPTY`] go, but for the kind's spares, the most recently emptied.
 fn release_idle(kind: Kind) {
+    if held(kind as usize) {
+        return;
+    }
     let gone: Vec<Heap> = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -754,7 +784,8 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         h.free.give_back(at, len);
         // `LARP_HEAP_KEEP`: a PC-memory heap stays; the keeper releases
         // those empty long enough ([`release_idle`]).
-        if kind != Kind::Card as usize && keep() {
+        // A held kind's heap stays whatever ([`held`]).
+        if held(kind) || (kind != Kind::Card as usize && keep()) {
             if h.empty() {
                 h.empty_since = Some(Instant::now());
             }

@@ -21,6 +21,12 @@
 //
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
+//
+// A pool may keep a reserve (`larp_d3d12ma_reserve`): a heap made ahead on another thread, held as
+// one piece of its whole size. A texture that finds no room in the pool's heaps lets the reserve go
+// and is placed in its heap, instead of a heap made on the texture's thread.
+#include <atomic>
+
 #include "D3D12MemAlloc.h"
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
@@ -31,6 +37,9 @@ struct Heaps {
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[3];
     UINT64 block;
+    // Each pool's reserve, if it has one, and whether a texture has been placed in it.
+    std::atomic<D3D12MA::Allocation*> reserve[3];
+    std::atomic<bool> used[3];
 };
 
 static D3D12_HEAP_FLAGS holds(int target) {
@@ -45,23 +54,24 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     desc.pAdapter = adapter;
     // A heap is not zeroed at its making: a piece holds what the texture before it held anyway.
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
-    Heaps made = {};
-    made.block = block;
-    HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
+    Heaps* made = new Heaps();
+    made->block = block;
+    HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block;
-        hr = made.allocator->CreatePool(&pool, &made.pools[i]);
+        hr = made->allocator->CreatePool(&pool, &made->pools[i]);
     }
     if (FAILED(hr)) {
-        for (D3D12MA::Pool* pool : made.pools)
+        for (D3D12MA::Pool* pool : made->pools)
             if (pool) pool->Release();
-        if (made.allocator) made.allocator->Release();
+        if (made->allocator) made->allocator->Release();
+        delete made;
         return hr;
     }
-    *heaps = new Heaps(made);
+    *heaps = made;
     return S_OK;
 }
 
@@ -121,14 +131,27 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         hr = heaps->allocator->AllocateMemory(&own, info, &piece);
         *how = 2;
     } else {
+        const int p = on_small ? 2 : target;
         D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[on_small ? 2 : target];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        in.CustomPool = heaps->pools[p];
+        heaps->used[p].store(true, std::memory_order_relaxed);
+        // With a reserve, the heaps there are first, then the reserve's heap, before one is made.
+        const bool reserved = heaps->reserve[p].load(std::memory_order_acquire) != nullptr;
+        in.Flags = grow && !reserved ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
-        if (FAILED(hr) && !grow) {
+        if (FAILED(hr) && reserved) {
+            if (D3D12MA::Allocation* reserve = heaps->reserve[p].exchange(nullptr, std::memory_order_acq_rel)) {
+                // Its heap is empty now and stays, as the pool's one empty heap (the allocator
+                // releases it at once only over the system's budget or beside another empty one).
+                reserve->Release();
+                *how |= 8;
+                hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+            }
+        }
+        if (FAILED(hr) && in.Flags == D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE) {
             in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
-            *how = 1;
+            if (!grow) *how |= 1;
         }
     }
     if (FAILED(hr)) return hr;
@@ -145,7 +168,8 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 
 // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
 // `grow` its pool may make a heap for it; without, it is placed in the heaps there are, and only
-// where none has room is a heap made all the same (`how` 1: the texture is needed). A texture
+// where none has room is a heap made all the same (`how` 1: the texture is needed; 8 is added where
+// the pool's reserve was let go for it). A texture
 // larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
 // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
 // device said it places on 4 KiB and then does not is placed at the default alignment.
@@ -170,6 +194,23 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     }
     *bytes = whole.SizeInBytes;
     return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+}
+
+// A reserve made for pool `p` (0 to 2, as `Heaps::pools`): a heap of the pool's, made here unless
+// one is empty, taken whole. S_FALSE where the pool has one or no texture was placed in it yet.
+extern "C" HRESULT larp_d3d12ma_reserve(Heaps* heaps, UINT32 p) {
+    if (p >= 3 || !heaps->used[p].load(std::memory_order_relaxed) ||
+        heaps->reserve[p].load(std::memory_order_acquire) != nullptr)
+        return S_FALSE;
+    D3D12MA::ALLOCATION_DESC in = {};
+    in.CustomPool = heaps->pools[p];
+    const D3D12_RESOURCE_ALLOCATION_INFO info = { heaps->block, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT };
+    D3D12MA::Allocation* piece = nullptr;
+    const HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &piece);
+    if (FAILED(hr)) return hr;
+    D3D12MA::Allocation* none = nullptr;
+    if (!heaps->reserve[p].compare_exchange_strong(none, piece, std::memory_order_acq_rel)) piece->Release();
+    return S_OK;
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
