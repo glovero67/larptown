@@ -185,6 +185,10 @@ impl Pending {
                 made
             }
         };
+        self.make_with(host);
+    }
+
+    fn make_with(&self, host: impl Fn() -> Option<HostPipeline> + Copy) {
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
         // already (`super::blobs::unless_on_disk`): at a start after the
@@ -3873,6 +3877,37 @@ mod tests {
             assert!(pipeline.warmed.load(Ordering::Relaxed));
             assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         }
+    }
+
+    #[test]
+    fn reset_after_cached_creation_wakes_a_waiter_without_retrying() {
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET;
+
+        let p = pending("compute", "reset");
+        let (ready, waiting) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let pipeline = &p;
+            let waiter = scope.spawn(move || {
+                let (lock, done) = &DONE;
+                let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                ready.send(()).unwrap();
+                let (_held, timeout) = done
+                    .wait_timeout_while(held, Duration::from_secs(5), |_| pipeline.made.get().is_none())
+                    .unwrap_or_else(|e| e.into_inner());
+                assert!(!timeout.timed_out());
+                assert!(matches!(pipeline.made.get(), Some(None)));
+            });
+            waiting.recv().unwrap();
+            // The waiter has released the mutex inside wait_timeout_while.
+            drop(DONE.0.lock().unwrap_or_else(|e| e.into_inner()));
+            p.make_with(|| {
+                let error = super::super::blobs::tests::reset_after_cached_creation().unwrap_err();
+                assert_eq!(error.code(), DXGI_ERROR_DEVICE_RESET);
+                // HostPipeline::new reports a failed creation to Pending as None.
+                None
+            });
+            waiter.join().unwrap();
+        });
     }
 
     #[test]
