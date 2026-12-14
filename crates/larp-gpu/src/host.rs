@@ -3257,6 +3257,10 @@ fn create() -> windows::core::Result<Host> {
             );
             larp_shader::emit::set_host_max_wave(effective_wave);
         }
+        tracing::info!(
+            programs = larp_shader::emit::f16_native_program_count(),
+            "shader translation: programs listed in LARP_F16_NATIVE_PROGRAMS (host f32 to f16 narrowing)"
+        );
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

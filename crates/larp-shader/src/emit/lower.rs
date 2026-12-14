@@ -4712,6 +4712,38 @@ pub fn f16_native() -> bool {
     })
 }
 
+/// `LARP_F16_NATIVE_PROGRAMS`: comma-separated program hashes (16 hex digits) whose f32 to f16
+/// narrowing is the host's own (as `LARP_F16_NATIVE=1` for every program: `legacyF32ToF16` toward
+/// zero, `fptrunc` nearest even); every other program keeps the exact default. Read once; part
+/// of the shader cache's key (`crate::SWITCHES`).
+fn f16_native_programs() -> &'static [u64] {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| parse_program_hashes(&std::env::var("LARP_F16_NATIVE_PROGRAMS").unwrap_or_default()))
+}
+
+/// The 16-hex program hashes (optional `0x`) in a comma-separated list; entries that do not
+/// parse are skipped.
+fn parse_program_hashes(v: &str) -> Vec<u64> {
+    v.split(',')
+        .filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok())
+        .collect()
+}
+
+/// How many programs `LARP_F16_NATIVE_PROGRAMS` lists (for the startup line).
+pub fn f16_native_program_count() -> usize {
+    f16_native_programs().len()
+}
+
+/// Whether the program being translated narrows to f16 with the host's own conversion:
+/// `LARP_F16_NATIVE=1` (all) or the program is in `LARP_F16_NATIVE_PROGRAMS`.
+fn f16_native_here() -> bool {
+    if f16_native() {
+        return true;
+    }
+    let hash = super::by_hash::current_hash();
+    hash != 0 && f16_native_programs().contains(&hash)
+}
+
 /// Whether the clean-up widens and shares raw buffer loads (upstream #5478): scalar
 /// `rawBufferLoad.i32` calls of neighbouring dwords in one block become one load of two
 /// to four dwords, and a load reuses an earlier one of the same place with a wider mask.
@@ -8048,7 +8080,7 @@ impl<'a> Lower<'a> {
     /// [`Self::f16_bits_rne`] and toward zero [`Self::f16_bits_soft`].
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
-        if !f16_native() {
+        if !f16_native_here() {
             if !rtz {
                 // The nearest-even branches of `f16_bits_soft` are kept as the
                 // reference this conversion-free form must match; `rne_tests` compares them.
@@ -20609,5 +20641,20 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+#[cfg(test)]
+mod f16_native_programs_tests {
+    use super::parse_program_hashes;
+
+    #[test]
+    fn the_program_list_takes_16_hex_hashes_and_skips_the_rest() {
+        assert!(parse_program_hashes("").is_empty());
+        assert_eq!(
+            parse_program_hashes("0a5ecfee12345678, 0xDEADBEEF00000001 ,191ecaed00000002"),
+            [0x0a5e_cfee_1234_5678, 0xDEAD_BEEF_0000_0001, 0x191e_caed_0000_0002]
+        );
+        assert_eq!(parse_program_hashes("junk,,12,zz"), [0x12]);
     }
 }
