@@ -95,7 +95,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -3579,15 +3579,19 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
+        // SAFETY: an open list; `record_jobs` already ended the build passes
+        // on this list with a UAV barrier, so only the post-build resource transition
+        // to copy source is needed here.
         unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
+            l.list.ResourceBarrier(&[transition(
+                &post.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
         }
         l.keep(&post.resource);
     }
+    let mut post_barriers = PostCopyBarriers::new(uav_barrier);
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3627,11 +3631,82 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            post_barriers.push(
+                copy.buffer.as_raw() as usize,
+                || uav_barrier_for(&copy.buffer),
+                uav_barrier,
+            );
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    let barriers = post_barriers.as_slice();
+    if !barriers.is_empty() {
+        // SAFETY: an open list; every destination buffer is kept alive for the command list's
+        // lifetime via its `Arc<Shadow>` in `copy.refresh` / `copy.gpu_writes`, and
+        // `uav_barrier_for` borrows its raw pointer without taking ownership.
+        unsafe { l.list.ResourceBarrier(barriers) };
+    }
+}
+
+struct PostCopyBarriers<B> {
+    inline_keys: [usize; 8],
+    inline_len: usize,
+    overflow_keys: Option<HashSet<usize>>,
+    inline_barriers: [B; 8],
+    overflow_barriers: Vec<B>,
+}
+
+impl<B> PostCopyBarriers<B> {
+    fn new(mut make_empty: impl FnMut() -> B) -> Self {
+        Self {
+            inline_keys: [0; 8],
+            inline_len: 0,
+            overflow_keys: None,
+            inline_barriers: std::array::from_fn(|_| make_empty()),
+            overflow_barriers: Vec::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        key: usize,
+        make_barrier: impl FnOnce() -> B,
+        mut make_empty: impl FnMut() -> B,
+    ) {
+        if let Some(set) = self.overflow_keys.as_mut() {
+            if set.insert(key) {
+                self.overflow_barriers.push(make_barrier());
+            }
+            return;
+        }
+        if self.inline_keys[..self.inline_len].contains(&key) {
+            return;
+        }
+        if self.inline_len < self.inline_keys.len() {
+            self.inline_keys[self.inline_len] = key;
+            self.inline_barriers[self.inline_len] = make_barrier();
+            self.inline_len += 1;
+            return;
+        }
+        let mut keys = HashSet::with_capacity(16);
+        let mut barriers = Vec::with_capacity(16);
+        for i in 0..self.inline_len {
+            keys.insert(self.inline_keys[i]);
+            barriers.push(std::mem::replace(&mut self.inline_barriers[i], make_empty()));
+        }
+        keys.insert(key);
+        barriers.push(make_barrier());
+        self.overflow_keys = Some(keys);
+        self.overflow_barriers = barriers;
+    }
+
+    fn as_slice(&self) -> &[B] {
+        if self.overflow_keys.is_some() {
+            &self.overflow_barriers
+        } else {
+            &self.inline_barriers[..self.inline_len]
+        }
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
@@ -5484,5 +5559,53 @@ mod live_parts_tests {
         assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
         assert!(COUNTS_BYTES >= 34000 + u64::from(POSITION_COUNTS) * 4);
         assert_eq!(POSITION_COUNTS_AT * 4, 34000);
+    }
+}
+
+#[cfg(test)]
+mod give_sizes_barrier_tests {
+    use super::PostCopyBarriers;
+
+    #[test]
+    fn empty_targets_produce_no_barriers() {
+        let barriers = PostCopyBarriers::new(|| 0usize);
+        assert!(barriers.as_slice().is_empty());
+    }
+
+    #[test]
+    fn duplicate_keys_within_inline_capacity_preserve_order_and_evaluate_once() {
+        let mut barriers = PostCopyBarriers::new(|| 0usize);
+        let mut calls = 0usize;
+        for key in [7usize, 3, 7, 9, 3, 7] {
+            barriers.push(
+                key,
+                || {
+                    calls += 1;
+                    key * 10
+                },
+                || 0usize,
+            );
+        }
+        assert_eq!(calls, 3);
+        assert_eq!(barriers.as_slice(), [70, 30, 90]);
+    }
+
+    #[test]
+    fn overflow_past_inline_capacity_deduplicates_preserving_order() {
+        let mut barriers = PostCopyBarriers::new(|| 0usize);
+        let mut calls = 0usize;
+        for key in (0usize..256).chain((0usize..256).rev()) {
+            barriers.push(
+                key,
+                || {
+                    calls += 1;
+                    key * 10
+                },
+                || 0usize,
+            );
+        }
+        assert_eq!(calls, 256);
+        let expected: Vec<usize> = (0..256).map(|k| k * 10).collect();
+        assert_eq!(barriers.as_slice(), expected.as_slice());
     }
 }
