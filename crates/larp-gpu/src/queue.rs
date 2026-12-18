@@ -769,6 +769,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         larp_tracy::title_thread_name("title: submits");
         crate::threadcpu::role(crate::threadcpu::SUBMITS);
+        crate::spin::submit();
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
@@ -1178,6 +1179,7 @@ extern "system" fn present(
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
     crate::threadcpu::role(crate::threadcpu::PRESENTS);
+    crate::spin::title();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     crate::slowframe::present_begins();

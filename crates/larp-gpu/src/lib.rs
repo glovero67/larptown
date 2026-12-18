@@ -30,6 +30,7 @@ mod pix;
 mod made;
 mod heaps;
 mod sparse;
+mod spin;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;

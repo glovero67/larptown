@@ -3870,6 +3870,7 @@ impl State {
     /// worked a table's list (the key missed what moved).
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         use crate::tablefill::{N, add};
+        crate::spin::bind();
         add(N::Binds, 1);
         if compute {
             add(N::BindsCompute, 1);
