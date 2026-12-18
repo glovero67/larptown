@@ -236,6 +236,16 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// The title recorded a call of kind `kind` (`crate::host::RECORDED_`)
+/// into `this`: noted on its host list, for the line of the time between
+/// lists (`crate::host::HostList::recorded`).
+#[inline]
+fn recorded(this: This, kind: u8) {
+    if let Some(host) = host_list(this) {
+        host.recorded(kind);
+    }
+}
+
 /// All the host lists a closed title list was recorded into, in order: its
 /// earlier parts (cut at its value writes and waits), then its current
 /// one. For a submission that runs them at once, which takes only lists
@@ -269,6 +279,8 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
+    // Work of the layer's inside the title's list (`LARP_FOLD_LISTS` never folds it).
+    host.recorded(crate::host::RECORDED_OTHER);
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     state.mark_used();
     Some(f(host, &mut state))
@@ -1114,6 +1126,7 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    recorded(this, crate::host::RECORDED_BARRIER);
     let _zone = larp_tracy::zone_fine!("list: barrier");
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1149,6 +1162,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
+            // `LARP_FOLD_LISTS` (`crate::host::fold_lists`): kept as recorded.
+            const _: () = assert!(size_of::<D3D12_RESOURCE_BARRIER>() == size_of::<[u64; 4]>());
+            // SAFETY: the same 32 bytes, 8-aligned; kept as plain bytes.
+            list.fold_legacy(unsafe { std::slice::from_raw_parts(host.as_ptr().cast::<[u64; 4]>(), host.len()) });
         }
     }
     0
@@ -1283,6 +1300,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    recorded(this, crate::host::RECORDED_COPY);
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1309,6 +1327,7 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    recorded(this, crate::host::RECORDED_COPY);
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     let Some(list) = host_list(this) else {
         return;
@@ -1371,6 +1390,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    recorded(this, crate::host::RECORDED_COPY);
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
@@ -1748,6 +1768,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    recorded(this, crate::host::RECORDED_COPY);
     let _zone = larp_tracy::zone_fine!("list: resolve");
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -1820,6 +1841,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    recorded(this, crate::host::RECORDED_COPY);
     let _zone = larp_tracy::zone_fine!("list: clear");
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
@@ -1873,6 +1895,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    recorded(this, crate::host::RECORDED_COPY);
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
@@ -1921,6 +1944,7 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    recorded(this, crate::host::RECORDED_COPY);
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
@@ -2000,6 +2024,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    recorded(this, crate::host::RECORDED_OTHER);
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -2007,6 +2032,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    recorded(this, crate::host::RECORDED_OTHER);
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -2034,6 +2060,7 @@ extern "system" fn resolve_queries(
     offset: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
+    recorded(this, crate::host::RECORDED_OTHER);
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
@@ -2381,26 +2408,26 @@ mod state {
         first_instance: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
-        super::count_draw();
+        super::count_draw(this);
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
-        super::count_dispatch();
+        super::count_dispatch(this);
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
-        super::count_dispatch();
+        super::count_dispatch(this);
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
-        super::count_draw();
+        super::count_draw(this);
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
@@ -2418,7 +2445,7 @@ mod state {
         _payload: u64,
     ) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
-        super::count_draw();
+        super::count_draw(this);
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
@@ -2435,14 +2462,15 @@ mod state {
         first_instance: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
-        super::count_draw();
+        super::count_draw(this);
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
 }
 
-fn count_draw() {
+fn count_draw(this: This) {
+    recorded(this, crate::host::RECORDED_WORK);
     // Only the debug report of attempted commands reads these counters.
     // Leave the native-frame and optional card timing measurements alone.
     if cfg!(feature = "diagnostics") { DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
@@ -2468,7 +2496,7 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
-    count_draw();
+    count_draw(this);
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
@@ -2519,7 +2547,8 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn count_dispatch() {
+fn count_dispatch(this: This) {
+    recorded(this, crate::host::RECORDED_WORK);
     if cfg!(feature = "diagnostics") { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2674,6 +2703,7 @@ extern "system" fn wait_value64(
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    recorded(this, crate::host::RECORDED_BARRIER);
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
@@ -2704,11 +2734,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    recorded(this, crate::host::RECORDED_COPY);
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    recorded(this, crate::host::RECORDED_COPY);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {

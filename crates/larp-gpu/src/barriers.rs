@@ -601,6 +601,48 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
     ]
 }
 
+/// `LARP_TWIN_FAST=1` (opt-in, runtime only): the pass that draws a depth
+/// plane's twin into the plane leaves the texture in DEPTH_STENCIL_WRITE
+/// and the title's entry that takes it out of UNORDERED_ACCESS starts from
+/// there ([`twin_fused_entry`], [`fuse_back`]): one whole-texture layout
+/// change (DEPTH_STENCIL_WRITE -> COMMON, the depth expand) less per such
+/// entry. Where that cannot be shown to equal the two barriers, the pass
+/// takes the texture back to COMMON as without the switch (counted,
+/// `crate::resource::TWIN_FAST`).
+pub(crate) fn twin_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_TWIN_FAST"))
+}
+
+/// [`twin_fast`]: the one entry of `textures` the pass's barrier back
+/// (`depth_written`'s second) may be folded into, for an entry taking the
+/// range `sub` of the depth texture `resource` out of UNORDERED_ACCESS.
+/// Only where the two barriers in a row (back, then the entry) equal the
+/// entry from DEPTH_STENCIL_WRITE: the range and the entry's are the whole
+/// texture, as the barrier back's is; the entry starts in COMMON (the
+/// barrier back's end); no other entry of the call names the texture (one
+/// pass, nothing between); no flags (a discard's meaning depends on the
+/// layout before).
+pub(crate) fn twin_fused_entry(textures: &[Texture], resource: *mut core::ffi::c_void, sub: [u32; 6]) -> Option<usize> {
+    if sub != WHOLE {
+        return None;
+    }
+    let mut naming = textures.iter().enumerate().filter(|(_, t)| t.resource == resource);
+    let (at, t) = naming.next()?;
+    if naming.next().is_some() || t.sub != WHOLE || t.layout[0] != LAYOUT_COMMON || t.flags != 0 {
+        return None;
+    }
+    Some(at)
+}
+
+/// [`twin_fast`]: entry `t` from where the pass left the texture (the
+/// barrier back's start, `back`) instead of COMMON; its after side stays.
+pub(crate) fn fuse_back(t: &mut Texture, back: &Texture) {
+    t.sync[0] = back.sync[0];
+    t.access[0] = back.access[0];
+    t.layout[0] = back.layout[0];
+}
+
 /// A global barrier: sync before and after, access before and after
 /// (`D3D12_GLOBAL_BARRIER`'s layout).
 #[repr(C)]
@@ -1445,6 +1487,13 @@ fn record_compute(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textur
     }
 }
 
+/// `LARP_FOLD_LISTS` (`crate::host::fold_lists`): title barriers a direct
+/// list of barriers alone recorded ([`record`] took them as they are),
+/// recorded again at the end of the direct list before it.
+pub(crate) fn record_folded(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    record_plain(list7, globals, textures);
+}
+
 /// [`record`], the barriers as they are.
 fn record_plain(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
@@ -1509,8 +1558,27 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }
+        // `LARP_FOLD_LISTS` (`crate::host::fold_lists`): the barriers kept
+        // as recorded; a call that records copies of twins or clears too
+        // keeps its list from being folded.
+        if !read.twins.is_empty() {
+            list.fold_spoil();
+        }
+        let fast = twin_fast() && read.zeroed.is_empty();
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+            use windows::core::Interface;
+            let depth = &read.copies[*at];
+            let fused = if fast { twin_fused_entry(&read.textures, depth.texture.as_raw(), *sub) } else { None };
+            match (list.twin_out(depth, twin, *sub, fused.is_some()), fused) {
+                (Some(true), Some(entry)) => {
+                    fuse_back(&mut read.textures[entry], &depth_written(depth)[1]);
+                    crate::resource::TWIN_FAST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                (Some(_), _) if fast => {
+                    crate::resource::TWIN_FAST[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                _ => {}
+            }
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
@@ -1520,7 +1588,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             crate::passes::by(stats::SITE_TITLE);
             if read.zeroed.is_empty() {
                 record(&list.list7, &read.kept, &read.textures);
+                list.fold_groups(&read.kept, &read.textures);
             } else {
+                list.fold_spoil();
                 zero_textures(list, read);
             }
             #[cfg(feature = "diagnostics")]
@@ -1710,6 +1780,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);
+    list.fold_groups(&[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -2229,6 +2300,57 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(resource: usize, sub: [u32; 6], layout: [u32; 2], flags: u32) -> Texture {
+        Texture {
+            sync: [SYNC_ALL, SYNC_DEPTH_STENCIL],
+            access: [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE],
+            layout,
+            resource: resource as *mut core::ffi::c_void,
+            sub,
+            flags,
+        }
+    }
+
+    /// LARP_TWIN_FAST folds the pass's barrier back only into the one
+    /// whole, flagless entry of that texture that starts in COMMON.
+    #[test]
+    fn twin_fast_folds_only_the_one_whole_entry_from_common() {
+        let d = 0x1000usize as *mut core::ffi::c_void;
+        let out = [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE];
+        let other = entry(0x2000, WHOLE, out, 0);
+        assert_eq!(twin_fused_entry(&[other, entry(0x1000, WHOLE, out, 0)], d, WHOLE), Some(1));
+        // A range of the texture, in the twin's entry or the barrier's.
+        let range = [0, 1, 0, 1, 0, 1];
+        assert_eq!(twin_fused_entry(&[entry(0x1000, WHOLE, out, 0)], d, range), None);
+        assert_eq!(twin_fused_entry(&[entry(0x1000, range, out, 0)], d, WHOLE), None);
+        // Two entries of the texture, one not from COMMON, one with flags, none.
+        assert_eq!(twin_fused_entry(&[entry(0x1000, WHOLE, out, 0), entry(0x1000, WHOLE, out, 0)], d, WHOLE), None);
+        let generic = [LAYOUT_DIRECT_GENERIC_READ, LAYOUT_DEPTH_STENCIL_WRITE];
+        assert_eq!(twin_fused_entry(&[entry(0x1000, WHOLE, generic, 0)], d, WHOLE), None);
+        assert_eq!(twin_fused_entry(&[entry(0x1000, WHOLE, out, 1)], d, WHOLE), None);
+        assert_eq!(twin_fused_entry(&[other], d, WHOLE), None);
+    }
+
+    /// The folded entry is the barrier back's before side and the title
+    /// entry's after side, range and flags: what the two in a row did.
+    #[test]
+    fn twin_fast_fold_starts_where_the_pass_left() {
+        let back = Texture {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_ALL],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
+            layout: [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_COMMON],
+            resource: 0x1000usize as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags: 0,
+        };
+        let mut t = entry(0x1000, WHOLE, [LAYOUT_COMMON, LAYOUT_DIRECT_GENERIC_READ], 0);
+        let title = t;
+        fuse_back(&mut t, &back);
+        assert_eq!((t.sync[0], t.access[0], t.layout[0]), (back.sync[0], back.access[0], back.layout[0]));
+        assert_eq!((t.sync[1], t.access[1], t.layout[1]), (title.sync[1], title.access[1], title.layout[1]));
+        assert_eq!((t.resource, t.sub, t.flags), (title.resource, title.sub, title.flags));
+    }
 
     /// Only an entry that discards a texture straight
     /// into a layout it is read in is cleared; one into a layout it is then

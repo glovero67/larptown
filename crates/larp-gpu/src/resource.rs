@@ -408,6 +408,14 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// `LARP_TWIN_FAST` (`crate::barriers::twin_fast`), since the last
+/// `LARP_CARD_TIMES` report: plane passes whose barrier back to COMMON was
+/// folded into the title's next entry (one whole-texture layout change
+/// avoided), and those recorded with it as before (the fold not shown
+/// equal).
+pub(crate) static TWIN_FAST: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// The twin's texture, for the unordered access views of `this`.
 pub(crate) fn twin_resource<'a>(
     this: This,

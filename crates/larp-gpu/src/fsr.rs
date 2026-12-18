@@ -427,6 +427,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
+        // The upscaler records into the title's list (`LARP_FOLD_LISTS` never folds it).
+        list.recorded(crate::host::RECORDED_OTHER);
         ran = true;
         // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
         crate::cardzones::own(list, "layer: upscaler (FSR)");
