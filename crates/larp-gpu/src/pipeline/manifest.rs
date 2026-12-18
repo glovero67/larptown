@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 50] = [
+const RUNTIME_ONLY: [&str; 54] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -103,6 +103,11 @@ const RUNTIME_ONLY: [&str; 50] = [
     "LARP_DRAW_CLAMP_INST",
     // Copy-list submission strategy only; it changes no pipeline description or translation.
     "LARP_COPY_ENHANCED_BARRIER",
+    // Audio and title-sleep timing (larp-hle); no pipeline follows from them.
+    "LARP_APU_ASYNC",
+    "LARP_APU_SKIP_DECODE",
+    "LARP_SLEEP_PRECISE",
+    "LARP_SLEEP_SCALE_PCT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];

@@ -5,6 +5,15 @@
 //!
 //! The optional `LARP_WAIT_SPIN_US` setting lets all title-imported non-alertable single-object waits poll briefly
 //! before blocking; it has no caller-RVA filter. It is off by default; see the FAQ before enabling it.
+//!
+//! `LARP_SLEEP_PRECISE=1` sleeps the title's `Sleep(ms)` (ms > 0) on a
+//! high-resolution waitable timer for that time instead of the host `Sleep`
+//! (which with a 1 ms timer period lasts up to a period more); `Sleep(0)`
+//! and `Sleep(INFINITE)` stay host calls. `LARP_SLEEP_PRECISE=log` keeps the
+//! host `Sleep` and only logs. Either logs, once at 4096 and once at 65536
+//! sleeps, the ms values asked for (with the mean time actually slept) and
+//! the first places that asked. `LARP_SLEEP_SCALE_PCT=<1..100>` (probe)
+//! sleeps that percentage of the time asked (on the precise timer when on).
 #![allow(non_snake_case)]
 
 use std::hint::spin_loop;
@@ -33,10 +42,185 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
-    // SAFETY: plain wait.
-    larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
-        windows_sys::Win32::System::Threading::Sleep(ms)
-    });
+    let config = sleep_config();
+    if !config.precise && !config.log && config.scale_pct == 100 {
+        // SAFETY: plain wait.
+        larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
+            windows_sys::Win32::System::Threading::Sleep(ms)
+        });
+        return;
+    }
+    let start = Instant::now();
+    larp_gpu::framewaits::title_sleep(place, ms, || sleep_for(ms, config));
+    if config.log {
+        note_sleep(place, ms, start.elapsed());
+    }
+}
+
+/// `LARP_SLEEP_PRECISE` and `LARP_SLEEP_SCALE_PCT`, read once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SleepConfig {
+    precise: bool,
+    log: bool,
+    scale_pct: u32,
+}
+
+fn parse_sleep_config(precise: Option<&str>, scale: Option<&str>) -> SleepConfig {
+    let precise = precise.map(|v| v.trim().to_ascii_lowercase());
+    let (precise, log) = match precise.as_deref() {
+        Some("1" | "on" | "true" | "yes") => (true, true),
+        Some("log") => (false, true),
+        _ => (false, false),
+    };
+    let scale_pct = scale
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&p| p > 0)
+        .map_or(100, |p| p.min(100));
+    SleepConfig { precise, log: log || scale_pct != 100, scale_pct }
+}
+
+fn sleep_config() -> SleepConfig {
+    static CONFIG: OnceLock<SleepConfig> = OnceLock::new();
+    *CONFIG.get_or_init(|| {
+        let precise = std::env::var("LARP_SLEEP_PRECISE").ok();
+        let scale = std::env::var("LARP_SLEEP_SCALE_PCT").ok();
+        let config = parse_sleep_config(precise.as_deref(), scale.as_deref());
+        if config.log {
+            tracing::info!(
+                precise = config.precise,
+                scale_pct = config.scale_pct,
+                "title Sleep: LARP_SLEEP_PRECISE / LARP_SLEEP_SCALE_PCT"
+            );
+        }
+        config
+    })
+}
+
+/// The 100 ns units a `Sleep(ms)` lasts at `scale_pct` percent.
+fn sleep_units(ms: u32, scale_pct: u32) -> i64 {
+    i64::from(ms) * 10_000 * i64::from(scale_pct) / 100
+}
+
+/// The title's sleep as configured: `Sleep(0)` (a yield) and
+/// `Sleep(INFINITE)` stay host calls.
+fn sleep_for(ms: u32, config: SleepConfig) {
+    use windows_sys::Win32::System::Threading::Sleep as host_sleep;
+    if ms == 0 || ms == u32::MAX {
+        // SAFETY: plain wait.
+        unsafe { host_sleep(ms) };
+        return;
+    }
+    let units = sleep_units(ms, config.scale_pct);
+    if config.precise && precise_sleep(units) {
+        return;
+    }
+    // SAFETY: plain wait (whole ms, at least 1).
+    unsafe { host_sleep(((units + 9_999) / 10_000).max(1) as u32) };
+}
+
+/// Sleeps `units` (100 ns) on this thread's high-resolution waitable
+/// timer; false if there is none.
+fn precise_sleep(units: i64) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
+        TIMER_ALL_ACCESS,
+    };
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    /// The thread's timer, closed when the thread ends.
+    struct Timer(HANDLE);
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: our timer.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+    thread_local! {
+        // SAFETY: an unnamed timer with default security.
+        static TIMER: Timer = Timer(unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        });
+    }
+    TIMER
+        .try_with(|timer| {
+            if timer.0.is_null() {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| tracing::warn!("title Sleep: no high-resolution timer; host Sleep"));
+                return false;
+            }
+            // Negative: relative to now.
+            let due = -units;
+            // SAFETY: our timer; one-shot, no completion routine.
+            if unsafe { SetWaitableTimer(timer.0, &due, 0, None, std::ptr::null(), 0) } == 0 {
+                return false;
+            }
+            // SAFETY: our timer.
+            unsafe { host_wait_for_single_object(timer.0, u32::MAX) == WAIT_OBJECT_0 }
+        })
+        .unwrap_or(false)
+}
+
+/// What the title's sleeps asked for: per ms value (calls, time slept),
+/// and the first places with their ms.
+#[derive(Default)]
+struct SleepLog {
+    calls: u64,
+    by_ms: std::collections::BTreeMap<u32, (u64, Duration)>,
+    places: Vec<(usize, u32, u64)>,
+}
+
+/// Distinct ms values and places kept.
+const LOGGED_MS: usize = 32;
+const LOGGED_PLACES: usize = 24;
+
+impl SleepLog {
+    fn note(&mut self, place: usize, ms: u32, slept: Duration) -> bool {
+        self.calls += 1;
+        if let Some(entry) = self.by_ms.get_mut(&ms) {
+            entry.0 += 1;
+            entry.1 += slept;
+        } else if self.by_ms.len() < LOGGED_MS {
+            self.by_ms.insert(ms, (1, slept));
+        }
+        if let Some(entry) = self.places.iter_mut().find(|e| e.0 == place && e.1 == ms) {
+            entry.2 += 1;
+        } else if self.places.len() < LOGGED_PLACES {
+            self.places.push((place, ms, 1));
+        }
+        matches!(self.calls, 4096 | 65536)
+    }
+
+    fn lines(&self) -> (String, String) {
+        let ms = self
+            .by_ms
+            .iter()
+            .map(|(ms, (n, slept))| format!("{ms}ms x{n} (mean {:.2} ms)", slept.as_secs_f64() * 1e3 / *n as f64))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let places = self
+            .places
+            .iter()
+            .map(|(place, ms, n)| format!("{place:#x}:{ms}ms x{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (ms, places)
+    }
+}
+
+fn note_sleep(place: usize, ms: u32, slept: Duration) {
+    static LOG: std::sync::Mutex<Option<SleepLog>> = std::sync::Mutex::new(None);
+    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let log = log.get_or_insert_with(SleepLog::default);
+    if log.note(place, ms, slept) {
+        let (by_ms, places) = log.lines();
+        tracing::info!(calls = log.calls, by_ms = %by_ms, places = %places, "title Sleep: ms asked (mean slept), places (title RVA)");
+    }
 }
 
 /// Maximum spin window accepted from the environment. Longer windows
@@ -186,6 +370,54 @@ mod tests {
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, ReleaseMutex, SetEvent,
     };
+
+    #[test]
+    fn sleep_config_is_off_by_default() {
+        let off = SleepConfig { precise: false, log: false, scale_pct: 100 };
+        assert_eq!(parse_sleep_config(None, None), off);
+        assert_eq!(parse_sleep_config(Some("0"), Some("100")), off);
+        assert_eq!(parse_sleep_config(Some("1"), None), SleepConfig { precise: true, log: true, scale_pct: 100 });
+        assert_eq!(parse_sleep_config(Some("log"), None), SleepConfig { precise: false, log: true, scale_pct: 100 });
+        assert_eq!(parse_sleep_config(None, Some("50")), SleepConfig { precise: false, log: true, scale_pct: 50 });
+        assert_eq!(parse_sleep_config(None, Some("0")), off);
+        assert_eq!(parse_sleep_config(None, Some("250")), off);
+        assert_eq!(parse_sleep_config(None, Some("x")), off);
+    }
+
+    #[test]
+    fn sleep_units_scale() {
+        assert_eq!(sleep_units(1, 100), 10_000);
+        assert_eq!(sleep_units(2, 50), 10_000);
+        assert_eq!(sleep_units(1, 25), 2_500);
+    }
+
+    #[test]
+    fn precise_sleep_lasts_about_the_time_asked() {
+        let start = Instant::now();
+        for _ in 0..20 {
+            assert!(precise_sleep(sleep_units(1, 100)));
+        }
+        let mean = start.elapsed().as_secs_f64() * 1e3 / 20.0;
+        // At least the time asked; loose upper bound for a busy test machine.
+        assert!((0.99..1.9).contains(&mean), "mean {mean} ms");
+    }
+
+    #[test]
+    fn sleep_log_keeps_first_values_and_places() {
+        let mut log = SleepLog::default();
+        for i in 0..4095u32 {
+            assert!(!log.note(0x100 + (i % 3) as usize, 1 + i % 2, Duration::from_millis(1)));
+        }
+        assert!(log.note(0x100, 1, Duration::from_millis(1)));
+        let (by_ms, places) = log.lines();
+        assert!(by_ms.starts_with("1ms x2049 (mean 1.00 ms), 2ms x2047"), "{by_ms}");
+        assert!(places.contains("0x100:1ms x"), "{places}");
+        for ms in 0..100 {
+            log.note(0, ms, Duration::ZERO);
+        }
+        assert_eq!(log.by_ms.len(), LOGGED_MS);
+        assert_eq!(log.places.len(), LOGGED_PLACES);
+    }
 
     #[test]
     fn spin_setting_is_off_by_default_and_bounded() {
