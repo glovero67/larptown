@@ -32,6 +32,19 @@
 //! submitted in (both by record); a record's fields, its page budget among
 //! them (set when it is made, by its number). What changes is which task
 //! starts first, which differs from frame to frame as it is.
+//!
+//! One thing the title needs of the order, and the pop keeps ([`may_pass`]):
+//! the first task not yet done, by record, is being run whenever a thread
+//! is there to run it. A task that is out of command-buffer pages (its
+//! budget and the spare ones) waits, in the title's page call, until the
+//! render thread waits for it: only then may its list be sent in part and
+//! its pages come back. First in, first out that task is always one already
+//! taken. Were every recording thread to take a later task and each run out
+//! of pages, the one the render thread waits for would stay queued with no
+//! thread left to take it, and the frame would stand still (the title's
+//! watchdog then ends the run, at title+0x23cf683). So a pop takes a task
+//! from behind the queue's first only while a task made before that first
+//! one is still with a thread; otherwise it takes the first.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
@@ -92,6 +105,15 @@ fn bring_longest(ring: &mut [usize], popped: usize, queued: usize, cost: impl Fn
     (place, ahead)
 }
 
+/// Whether a pop may take a task from behind the queue's first, the task of
+/// record `first`: only while a task of an earlier record is with a thread
+/// (`taken`). Then the first task not yet done is not this one and is being
+/// run. With none, this is the task the render thread waits for first, and
+/// it must not be left queued (the module's text says why).
+fn may_pass(first: Option<usize>, taken: impl Fn(usize) -> bool) -> bool {
+    first.is_some_and(|first| (0..first.min(RING)).any(taken))
+}
+
 /// Whether the ring `after` [`bring_longest`] is `before` with the task at
 /// `place` moved to the front and nothing else changed, the queue was not
 /// empty, every pointer ahead of the first null one is a task (`is_task`)
@@ -121,20 +143,26 @@ fn sound(
 /// What a batch of tasks, each (pushed at, runs for) in one unit of time,
 /// takes from its first push to its last end when `workers` threads take
 /// them as they come free: the one pushed first (`longest_first` false), or
-/// the longest of those pushed by then.
+/// the longest of those pushed by then, as the pop takes it: only while a
+/// task pushed before the first one queued is still run ([`may_pass`]).
 fn replay(tasks: &[(u64, u64)], workers: usize, longest_first: bool) -> u64 {
     let mut left = tasks.to_vec();
     left.sort_by_key(|task| task.0);
-    let Some(&(first, _)) = left.first() else { return 0 };
+    let mut left: Vec<(usize, u64, u64)> = left.into_iter().enumerate().map(|(number, (pushed, run))| (number, pushed, run)).collect();
+    let Some(&(_, first, _)) = left.first() else { return 0 };
     let mut free = vec![first; workers.max(1)];
+    // The task each thread took last, by its number in the order pushed.
+    let mut runs = vec![usize::MAX; free.len()];
     let mut end = first;
     while !left.is_empty() {
         let worker = (0..free.len()).min_by_key(|&worker| free[worker]).unwrap_or(0);
-        let now = free[worker].max(left[0].0);
-        let pushed = left.iter().take_while(|task| task.0 <= now).count();
-        let take = if longest_first { longest(left[..pushed].iter().map(|task| task.1.min(u64::from(u32::MAX) - 1) as u32 + 1)) } else { 0 };
-        let (_, run) = left.remove(take);
+        let now = free[worker].max(left[0].1);
+        let pushed = left.iter().take_while(|task| task.1 <= now).count();
+        let pass = longest_first && may_pass(Some(left[0].0), |number| (0..free.len()).any(|other| other != worker && free[other] > now && runs[other] == number));
+        let take = if pass { longest(left[..pushed].iter().map(|task| task.2.min(u64::from(u32::MAX) - 1) as u32 + 1)) } else { 0 };
+        let (number, _, run) = left.remove(take);
         free[worker] = now + run;
+        runs[worker] = number;
         end = end.max(now + run);
     }
     end - first
@@ -497,6 +525,9 @@ static KIND: Kinds = Kinds::new();
 static RECORD_KIND: [AtomicU8; RING] = [const { AtomicU8::new(0) }; RING];
 static RECORD_BATCH: [AtomicU32; RING] = [const { AtomicU32::new(0) }; RING];
 static RECORD_PUSHED: [AtomicU64; RING] = [const { AtomicU64::new(0) }; RING];
+/// By the record's number: whether a recording thread has its task, from
+/// the pop that took it (under the title's lock) to the task's end.
+static RECORD_TAKEN: [AtomicBool; RING] = [const { AtomicBool::new(false) }; RING];
 /// The batches made so far, and the tasks made in this run of the phases.
 static BATCH: AtomicU32 = AtomicU32::new(0);
 static MADE: AtomicU32 = AtomicU32::new(0);
@@ -507,8 +538,11 @@ static RUN_TASK: AtomicUsize = AtomicUsize::new(0);
 /// `frame_run_render_phases` as it was, where the detour is this file's.
 static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 /// Pops, those that took a task from behind the first, the places those
-/// were at, and the checks that failed; and the last two by kind.
+/// were at, and the checks that failed; and the last two by kind. And the
+/// pops of a task that took the first because no earlier task was with a
+/// thread ([`may_pass`]).
 static POPS: AtomicU64 = AtomicU64::new(0);
+static HELD: AtomicU64 = AtomicU64::new(0);
 static AHEAD: AtomicU64 = AtomicU64::new(0);
 static PLACES: AtomicU64 = AtomicU64::new(0);
 static UNSOUND: AtomicU64 = AtomicU64::new(0);
@@ -563,6 +597,9 @@ extern "system" fn run_task(task: usize, b: usize, c: usize, d: usize) -> u64 {
     let (kind, batch, pushed) = (RECORD_KIND[number].load(Relaxed), RECORD_BATCH[number].load(Relaxed), RECORD_PUSHED[number].load(Relaxed));
     let started = now();
     let result = original(task, b, c, d);
+    // Before this thread pops again: a pop that still reads the task as
+    // taken is another thread's, and this one has yet to pop.
+    RECORD_TAKEN[number].store(false, Relaxed);
     let ended = now();
     KIND.learn(kind, ((ended - started) / 1000).min(u64::from(u32::MAX)) as u32);
     if live.times {
@@ -573,8 +610,9 @@ extern "system" fn run_task(task: usize, b: usize, c: usize, d: usize) -> u64 {
 
 /// In place of the step of the ring's index in a recording thread's pop,
 /// with the title's lock held: the longest task queued is brought to the
-/// front, then the index is stepped as the title does; its new value goes
-/// back in eax, where the title's code that follows has it.
+/// front, if the first one may be passed ([`may_pass`]), then the index is
+/// stepped as the title does; its new value goes back in eax, where the
+/// title's code that follows has it.
 extern "C" fn pop_longest() -> u32 {
     // Set before the pop was aimed here, and never taken back.
     let Some(live) = LIVE.get() else { std::process::abort() };
@@ -587,9 +625,21 @@ extern "C" fn pop_longest() -> u32 {
         let queued = ((live.base + q.queued) as *const i32).read().max(0) as usize;
         let ring = std::slice::from_raw_parts_mut((live.base + q.ring) as *mut usize, RING);
         let before = live.check.then(|| ring.to_vec());
-        let cost = |task: usize| live.record(task).map_or(0, |number| KIND.cost(RECORD_KIND[number].load(Relaxed)));
+        // The queue is in the records' order: pushed so, and a pop only
+        // takes one out.
+        let first = if queued > 0 { live.record(ring[slot(popped, 0)]) } else { None };
+        let pass = may_pass(first, |number| RECORD_TAKEN[number].load(Relaxed));
+        // No task costs more than the first where it may not be passed.
+        let cost = |task: usize| if pass { live.record(task).map_or(0, |number| KIND.cost(RECORD_KIND[number].load(Relaxed))) } else { 0 };
         let (place, ahead) = bring_longest(ring, popped, queued, cost);
         POPS.fetch_add(1, Relaxed);
+        if first.is_some() && !pass {
+            HELD.fetch_add(1, Relaxed);
+        }
+        // The pointer the title takes next: with this thread until its end.
+        if let Some(number) = live.record(ring[slot(popped, 0)]) {
+            RECORD_TAKEN[number].store(true, Relaxed);
+        }
         if place > 0 {
             AHEAD.fetch_add(1, Relaxed);
             PLACES.fetch_add(place as u64, Relaxed);
@@ -612,7 +662,7 @@ extern "C" fn pop_longest() -> u32 {
 
 /// What the pops did since this was last asked, in a line.
 fn order_line() -> String {
-    let (pops, ahead, places) = (POPS.swap(0, Relaxed), AHEAD.swap(0, Relaxed), PLACES.swap(0, Relaxed));
+    let (pops, ahead, places, held) = (POPS.swap(0, Relaxed), AHEAD.swap(0, Relaxed), PLACES.swap(0, Relaxed), HELD.swap(0, Relaxed));
     let mut by_kind: Vec<(u32, u32, u8)> = (0..KINDS)
         .map(|kind| (KIND_AHEAD[kind].swap(0, Relaxed), KIND_PLACES[kind].swap(0, Relaxed), kind as u8))
         .filter(|of| of.0 > 0)
@@ -626,7 +676,7 @@ fn order_line() -> String {
         })
         .collect();
     format!(
-        "phase order: {pops} pops, {ahead} took a task from behind the queue's first ({:.1} places behind on average): {}; {} checks failed{}",
+        "phase order: {pops} pops, {ahead} took a task from behind the queue's first ({:.1} places behind on average), {held} took the first with no earlier task being run: {}; {} checks failed{}",
         places as f64 / ahead.max(1) as f64,
         if said.is_empty() { "none".to_owned() } else { said.join("; ") },
         UNSOUND.load(Relaxed),
@@ -926,6 +976,58 @@ mod tests {
     }
 
     #[test]
+    fn the_first_task_is_passed_only_while_an_earlier_one_is_with_a_thread() {
+        // Nothing queued, or the first record of all: never.
+        assert!(!may_pass(None, |_| true));
+        assert!(!may_pass(Some(0), |_| true));
+        // Record 5 first: only a task of records 0 to 4.
+        assert!(!may_pass(Some(5), |_| false));
+        assert!(!may_pass(Some(5), |number| number == 5 || number == 9));
+        assert!(may_pass(Some(5), |number| number == 4));
+        assert!(may_pass(Some(5), |number| number == 0));
+        assert!(may_pass(Some(RING - 1), |number| number == RING - 2));
+        assert!(!may_pass(Some(usize::MAX), |number| number >= RING));
+    }
+
+    /// The records in the order `threads` pops take them, of tasks that
+    /// cost `costs` (by record, all queued), where the tasks of the records
+    /// `done` end before the next pop and no other task ends.
+    fn taken_by(costs: &[u32], threads: usize, done: &[usize]) -> Vec<usize> {
+        let queue: Vec<usize> = (1..=costs.len()).collect();
+        let mut ring = ring_with(0, &queue);
+        let mut taken = vec![false; costs.len()];
+        let (mut at, mut left, mut order) = (0, costs.len(), vec![]);
+        for _ in 0..threads.min(costs.len()) {
+            let first = Some(ring[slot(at, 0)] - 1);
+            let pass = may_pass(first, |number| taken[number] && !done.contains(&number));
+            bring_longest(&mut ring, at, left, |task| if pass { costs[task - 1] } else { 0 });
+            at = slot(at, 0);
+            taken[ring[at] - 1] = true;
+            order.push(ring[at] - 1);
+            left -= 1;
+        }
+        order
+    }
+
+    #[test]
+    fn the_first_task_not_done_is_always_with_a_thread() {
+        // Record 0 first, whatever it costs; then the longest ones.
+        assert_eq!(taken_by(&[1, 5, 9, 7, 3], 4, &[]), [0, 2, 3, 1]);
+        // Record 0 done before the second pop: record 1 is the one the
+        // render thread waits for next, and is taken before any longer one.
+        assert_eq!(taken_by(&[1, 5, 9, 7, 3], 4, &[0]), [0, 1, 2, 3]);
+        // Records 0 and 1 done: 2 is next, then the longest behind it.
+        assert_eq!(taken_by(&[1, 5, 2, 7, 3, 9], 4, &[0, 1]), [0, 1, 2, 5]);
+        // Every thread with a task, each of which may wait for pages: the
+        // first record not done is among them, however long the others.
+        let costs: Vec<u32> = (1..=57).collect();
+        for threads in 1..=8 {
+            assert!(taken_by(&costs, threads, &[]).contains(&0), "{threads}");
+            assert!(taken_by(&costs, threads + 2, &[0, 1]).contains(&2), "{threads}");
+        }
+    }
+
+    #[test]
     fn a_long_task_pushed_last_ends_the_batch_late_first_in_first_out_only() {
         // Eight short tasks, then the long one, all pushed at once, on two
         // threads: four short ones each, then the long one; or the long one
@@ -936,6 +1038,11 @@ mod tests {
         assert_eq!(replay(&tasks, 2, true), 14);
         assert_eq!(replay(&tasks, 8, false), 12);
         assert_eq!(replay(&tasks, 8, true), 10);
+        // The first task is taken first, then the longest while it runs:
+        // 1 and then 2 and 8 on one thread, 9 on the other; first in, first
+        // out 1 and 8, 2 and 9.
+        assert_eq!(replay(&[(0, 1), (0, 2), (0, 8), (0, 9)], 2, true), 11);
+        assert_eq!(replay(&[(0, 1), (0, 2), (0, 8), (0, 9)], 2, false), 11);
         // One thread: the sum, either way; none: as one.
         assert_eq!(replay(&tasks, 1, false), 26);
         assert_eq!(replay(&tasks, 1, true), 26);
