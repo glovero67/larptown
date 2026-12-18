@@ -13629,12 +13629,15 @@ impl HostList {
             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Notes a pipeline the list binds.
-    pub(crate) fn used_pipeline(&self, name: &str) {
+    /// Notes a pipeline the list binds. Whether it is the list's first
+    /// note of it.
+    pub(crate) fn used_pipeline(&self, name: &str) -> bool {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
+        let first = !pipelines.contains(name);
+        if first {
             pipelines.insert(name.to_owned());
         }
+        first
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -14325,16 +14328,17 @@ impl HostList {
         self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
     }
 
-    /// Keeps `object` alive until the list is reset.
-    pub(crate) fn keep(&self, object: &impl Interface) {
+    /// Keeps `object` alive until the list is reset. Whether the list did
+    /// not keep it yet.
+    pub(crate) fn keep(&self, object: &impl Interface) -> bool {
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
-            && let Ok(object) = object.cast::<windows::core::IUnknown>()
-        {
+        let first = deferred.kept_ids.insert(object.as_raw() as usize);
+        if first && let Ok(object) = object.cast::<windows::core::IUnknown>() {
             deferred.kept.push(object);
         }
+        first
     }
 
     #[cfg(test)]

@@ -544,6 +544,34 @@ fn const_reuse() -> crate::host::Mode {
     *ON.get_or_init(|| b2_mode("LARP_LIST_CONST_REUSE", "constant views reuse their slot for the same buffer, offset and size"))
 }
 
+/// `LARP_INDIRECT_PLAN` ([`State::execute_indirect`]): what an indirect
+/// execution asks of its pipeline, kind, stride and topology alone
+/// ([`IndirectPlan`]) is kept by them and not asked again, and its draw is
+/// prepared with the pipeline it found. `check`: asked anyway and compared.
+fn indirect_plan() -> crate::host::Mode {
+    static ON: std::sync::OnceLock<crate::host::Mode> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| b2_mode("LARP_INDIRECT_PLAN", "indirect executions keep what follows from their pipeline and kind"))
+}
+
+/// `LARP_BORROW_COPIES`: the recording threads write no memory they share
+/// at a draw for what only counts or lends: the fed heap's copy and an
+/// indirect execution's signature and arguments buffer are lent, not
+/// counted as held again ([`Lent`], [`Signature`]), and draws and
+/// dispatches are counted by the thread ([`count_ran`]).
+fn borrow_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| b2_mode("LARP_BORROW_COPIES", "shared copies lent and draws counted per thread").any())
+}
+
+/// `LARP_PIPELINE_NOTE_FAST` ([`State::bind_full`]): a pipeline the list
+/// noted and holds since its reset ([`Noted`]) is not noted and held again
+/// at a later change to it. `check`: noted anyway, and counted if the list
+/// had not had it.
+fn pipeline_note_fast() -> crate::host::Mode {
+    static ON: std::sync::OnceLock<crate::host::Mode> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| b2_mode("LARP_PIPELINE_NOTE_FAST", "a pipeline the list holds is not noted again"))
+}
+
 fn b2_mode(name: &str, what: &str) -> crate::host::Mode {
     let mode = crate::host::Mode::read(name);
     if mode.any() {
@@ -556,7 +584,152 @@ fn b2_mode(name: &str, what: &str) -> crate::host::Mode {
 /// the checks' counts, `crate::tablefill::checks_line`).
 pub(crate) fn b2_checks() -> bool {
     use crate::host::Mode::Check;
-    bind_stands() == Check || refill_fast() == Check || const_reuse() == Check
+    bind_stands() == Check
+        || refill_fast() == Check
+        || const_reuse() == Check
+        || indirect_plan() == Check
+        || pipeline_note_fast() == Check
+}
+
+/// What an indirect execution's checks find from its pipeline, kind, stride
+/// and topology alone (`LARP_INDIRECT_PLAN`): whether its rectangles are
+/// drawn as their first triangle, where a dispatch's program takes its
+/// first group's number ([`group_base`]) and how its record is bounded
+/// (`crate::indirect::bounded`), and whether the program is listed for the
+/// clamp or the check of draw records (`crate::argscheck`). Made only for
+/// an execution that passed its checks: a pipeline that is not skipped, no
+/// builder, made on the host and of the execution's kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct IndirectPlan {
+    made_rects: bool,
+    base: Option<(u32, u32)>,
+    exempt: Option<crate::indirect::Bound>,
+    clamps: bool,
+    checks: bool,
+}
+
+/// An [`IndirectPlan`]'s key: the title pipeline, its host pipeline object
+/// (another made at the title pipeline's address is another), the kind,
+/// the stride and the topology.
+type IndirectKey = (usize, usize, u32, u32, u32);
+
+/// The plans kept, one per slot by the pipeline and kind (a later one
+/// takes the slot).
+#[derive(Default)]
+struct IndirectPlans {
+    slots: [Option<(IndirectKey, IndirectPlan)>; 8],
+}
+
+impl IndirectPlans {
+    fn slot(key: &IndirectKey) -> usize {
+        (key.0 >> 6 ^ key.2 as usize) % 8
+    }
+
+    fn get(&self, key: &IndirectKey) -> Option<IndirectPlan> {
+        self.slots[Self::slot(key)].filter(|(k, _)| k == key).map(|(_, plan)| plan)
+    }
+
+    fn put(&mut self, key: IndirectKey, plan: IndirectPlan) {
+        self.slots[Self::slot(&key)] = Some((key, plan));
+    }
+}
+
+/// Whether a pipeline (`rects`: with a geometry stage that completes
+/// rectangles) can run an indirect execution of `kind` with `topology`.
+fn indirect_fits(kind: u32, topology: u32, made_rects: bool, (rects, compute, mesh): (bool, bool, bool)) -> bool {
+    match kind {
+        0 | 1 => (topology != RECTANGLES || made_rects || rects) && !compute && !mesh,
+        10 => !compute && mesh,
+        2 => compute,
+        _ => false,
+    }
+}
+
+/// The pipelines (host pipeline, root signature, name) a host list noted
+/// and holds since its reset (`LARP_PIPELINE_NOTE_FAST`), one per slot by
+/// the pipeline (a later one takes the slot): for the list `list`
+/// (`HostList::id`, another at each reset).
+#[derive(Default)]
+struct Noted {
+    list: u64,
+    slots: [(usize, usize, usize); 32],
+}
+
+impl Noted {
+    /// Whether `key` was noted for `list` before; it is now.
+    fn seen(&mut self, list: u64, key: (usize, usize, usize)) -> bool {
+        if self.list != list {
+            *self = Noted { list, ..Default::default() };
+        }
+        let slot = &mut self.slots[(key.0 >> 6) % 32];
+        if *slot == key {
+            return true;
+        }
+        *slot = key;
+        false
+    }
+}
+
+/// A host copy as [`Memo::find`] answers it: the fed heap's one copy lent
+/// (`LARP_BORROW_COPIES`; it lives as long as the process), or a copy held.
+enum Lent {
+    Fed(&'static std::sync::Arc<crate::shadow::Shadow>),
+    Held(std::sync::Arc<crate::shadow::Shadow>),
+}
+
+impl Lent {
+    /// The copy, held.
+    fn shared(self) -> std::sync::Arc<crate::shadow::Shadow> {
+        match self {
+            Lent::Fed(fed) => fed.clone(),
+            Lent::Held(held) => held,
+        }
+    }
+}
+
+impl std::ops::Deref for Lent {
+    type Target = std::sync::Arc<crate::shadow::Shadow>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Lent::Fed(fed) => fed,
+            Lent::Held(held) => held,
+        }
+    }
+}
+
+thread_local! {
+    /// Draws and dispatches the thread ran on the host and has not added
+    /// to [`DRAWN`] and [`DISPATCHED`] yet (`LARP_BORROW_COPIES`).
+    static RAN: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts a draw, or a dispatch, run on the host. `LARP_BORROW_COPIES`:
+/// with the thread's own, added to the totals every 256 and when the thread
+/// closes a list ([`ran_told`]): a frame's lists are closed before they are
+/// submitted, so the frame line reads every draw of the frame.
+fn count_ran(dispatch: bool) {
+    if !borrow_copies() {
+        (if dispatch { &DISPATCHED } else { &DRAWN }).fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let (draws, dispatches) = RAN.get();
+    let ran = if dispatch { (draws, dispatches + 1) } else { (draws + 1, dispatches) };
+    RAN.set(ran);
+    if ran.0 + ran.1 >= 256 {
+        ran_told();
+    }
+}
+
+/// The thread's counts of [`count_ran`], added to the totals.
+pub(crate) fn ran_told() {
+    let (draws, dispatches) = RAN.replace((0, 0));
+    if draws != 0 {
+        DRAWN.fetch_add(u64::from(draws), Ordering::Relaxed);
+    }
+    if dispatches != 0 {
+        DISPATCHED.fetch_add(u64::from(dispatches), Ordering::Relaxed);
+    }
 }
 
 /// What a bind reads beside its pipeline that a title call or the layer may
@@ -580,6 +753,10 @@ struct B2 {
     /// `epoch`.
     consts: crate::host::FastMap<(usize, usize, u64, u64), (u32, u64)>,
     epoch: (u64, u64),
+    /// `LARP_INDIRECT_PLAN`'s plans.
+    plans: IndirectPlans,
+    /// `LARP_PIPELINE_NOTE_FAST`'s pipelines.
+    noted: Noted,
 }
 
 impl B2 {
@@ -588,6 +765,8 @@ impl B2 {
         self.last = None;
         self.consts.clear();
         self.epoch = (0, 0);
+        self.plans = IndirectPlans::default();
+        self.noted = Noted::default();
     }
 }
 
@@ -691,7 +870,7 @@ impl Memo {
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
     /// found and kept.
     #[track_caller]
-    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<Lent> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -716,7 +895,7 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            return Some(if borrow_copies() { Lent::Fed(fed) } else { Lent::Held(fed.clone()) });
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
@@ -751,7 +930,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return Some(shadow.clone());
+            return Some(Lent::Held(shadow.clone()));
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -768,7 +947,7 @@ impl Memo {
             }
             self.slots[i] = Some((address, len, shadow.clone()));
         }
-        found
+        found.map(Lent::Held)
     }
 }
 
@@ -3508,6 +3687,12 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
+        self.prepare_checked(list, p, indexed)
+    }
+
+    /// [`State::prepare_for`] past its checks: with the host pipeline `p`
+    /// of the pipeline set, which is not skipped and of the draw's kind.
+    fn prepare_checked(&mut self, list: &HostList, p: &HostPipeline, indexed: bool) -> bool {
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
             return false;
@@ -3576,7 +3761,7 @@ impl State {
                     SizeInBytes: v.size,
                     StrideInBytes: v.stride,
                 };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                self.input_copies.push((false, shadow.shared(), v.address, u64::from(v.size)));
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
@@ -3603,7 +3788,7 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+            self.input_copies.push((true, shadow.shared(), v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
         true
@@ -3801,10 +3986,32 @@ impl State {
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
             self.sent.did += 1;
-            list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            // `LARP_PIPELINE_NOTE_FAST`: one the list noted and holds since
+            // its reset needs neither again.
+            let fast = pipeline_note_fast();
+            let noted = fast.any()
+                && self.b2.noted.seen(list.id(), (p.pso.as_raw() as usize, p.root.as_raw() as usize, p.name.as_ptr() as usize));
+            if noted && fast == crate::host::Mode::On {
+                crate::tablefill::add(crate::tablefill::N::PipelineNoteFast, 1);
+            } else {
+                let name = list.used_pipeline(&p.name);
+                // The title may release the pipeline before it submits the list.
+                let pso = list.keep(&p.pso);
+                let root = list.keep(&p.root);
+                if noted {
+                    crate::tablefill::add(crate::tablefill::N::PipelineNoteCompared, 1);
+                    if name || pso || root {
+                        crate::tablefill::add(crate::tablefill::N::PipelineNoteDiffer, 1);
+                        once!(
+                            name,
+                            pso,
+                            root,
+                            "LARP_PIPELINE_NOTE_FAST=check: a pipeline kept as noted was new to the list (said once; \
+                             counted)"
+                        );
+                    }
+                }
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -3889,7 +4096,7 @@ impl State {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias)
+                            self.memo.find(a, 1, Asker::ViewBias).map(Lent::shared)
                         });
                         continue;
                     }
@@ -4748,7 +4955,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        count_ran(true);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5574,7 +5781,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    count_ran(false);
                     true
                 }
                 Err(_) => false,
@@ -7138,7 +7345,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_ran(false);
         }
         self.queried(list, ran);
         if !ran {
@@ -7438,7 +7645,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_ran(false);
         }
         self.queried(list, ran);
         if !ran {
@@ -7463,62 +7670,103 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
-        // Skip before the argument clamp can mutate the indirect buffer.
-        if crate::pipeline::is_skipped(self.pipeline as This) {
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
-            return false;
-        }
-        if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
-        }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
-        // (done: nothing of it exists)
-        if kind != DISPATCH && self.masked_out() {
-            return true;
-        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+        // `LARP_INDIRECT_PLAN`: the plan kept for the pipeline set, if an
+        // execution of this kind passed the checks below with it.
+        let planning = indirect_plan();
+        let key = |s: &Self, p: &HostPipeline| (s.pipeline, p.pso.as_raw() as usize, kind, stride, s.topology);
+        let kept = match planning {
+            crate::host::Mode::Off => None,
+            _ => crate::pipeline::host_pipeline(self.pipeline as This)
+                .and_then(|p| Some((p, self.b2.plans.get(&key(self, p))?))),
         };
-        // Indirect rectangles (the title's tiled lighting, 256
-        // indirect draws a frame, makes their corners from the vertex
-        // number) are completed by the pipeline's geometry stage: the
-        // arguments stay the title's, three vertices a rectangle. They
-        // cannot be expanded on the CPU, which does not know their count.
-        // shortcut: in a pipeline without that stage, a rectangle with no
-        // per-vertex inputs is drawn as its first triangle (three vertices,
-        // half of it), and one with vertex buffers is not drawn.
-        let made_rects = !p.rects
-            && kind == DRAW
-            && self.topology == RECTANGLES
-            && !p.inputs.iter().any(|e| !e.per_instance);
-        if made_rects {
-            once!("rectangles: indirect ones without vertex inputs drawn as their first triangle");
-        }
-        let matches_kind = match kind {
-            DRAW | INDEXED => {
-                (self.topology != RECTANGLES || made_rects || p.rects) && !p.compute && !p.mesh
+        let (p, plan, planned) = match kept {
+            Some((p, plan)) if planning == crate::host::Mode::On => {
+                // (done: nothing of it exists)
+                if kind != DISPATCH && self.masked_out() {
+                    return true;
+                }
+                crate::tablefill::add(crate::tablefill::N::IndirectPlanHit, 1);
+                (p, plan, true)
             }
-            MESH => !p.compute && p.mesh,
-            DISPATCH => p.compute,
-            _ => false,
+            _ => {
+                // Skip before the argument clamp can mutate the indirect buffer.
+                if crate::pipeline::is_skipped(self.pipeline as This) {
+                    #[cfg(feature = "diagnostics")]
+                    crate::pipeline::note_drop(self.pipeline as This);
+                    return false;
+                }
+                if crate::pipeline::is_builder(self.pipeline as This) {
+                    return false;
+                }
+                // (done: nothing of it exists)
+                if kind != DISPATCH && self.masked_out() {
+                    return true;
+                }
+                let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+                    #[cfg(feature = "diagnostics")]
+                    crate::pipeline::note_drop(self.pipeline as This);
+                    return false;
+                };
+                // Indirect rectangles (the title's tiled lighting, 256
+                // indirect draws a frame, makes their corners from the vertex
+                // number) are completed by the pipeline's geometry stage: the
+                // arguments stay the title's, three vertices a rectangle. They
+                // cannot be expanded on the CPU, which does not know their count.
+                // shortcut: in a pipeline without that stage, a rectangle with no
+                // per-vertex inputs is drawn as its first triangle (three vertices,
+                // half of it), and one with vertex buffers is not drawn.
+                let made_rects = !p.rects
+                    && kind == DRAW
+                    && self.topology == RECTANGLES
+                    && !p.inputs.iter().any(|e| !e.per_instance);
+                if made_rects {
+                    once!("rectangles: indirect ones without vertex inputs drawn as their first triangle");
+                }
+                if !indirect_fits(kind, self.topology, made_rects, (p.rects, p.compute, p.mesh)) {
+                    why(&format!(
+                        "pipeline mismatch (compute {}, mesh {}, topology {})",
+                        p.compute, p.mesh, self.topology
+                    ));
+                    return false;
+                }
+                // A dispatch by a program that takes the number of its first
+                // group ([`group_base`]; asked for the dispatches that can be
+                // based, and for every one when the plan is kept).
+                let base = if kind == DISPATCH && (planning.any() || (max == 1 && count.is_none())) {
+                    group_base(p)
+                } else {
+                    None
+                };
+                let plan = IndirectPlan {
+                    made_rects,
+                    base,
+                    exempt: base
+                        .and(p.stages.first())
+                        .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str())),
+                    clamps: kind != DISPATCH && crate::argscheck::clamps(p),
+                    checks: kind != DISPATCH && crate::argscheck::checks(p),
+                };
+                if let Some((_, was)) = kept {
+                    crate::tablefill::add(crate::tablefill::N::IndirectPlanCompared, 1);
+                    if was != plan {
+                        crate::tablefill::add(crate::tablefill::N::IndirectPlanDiffer, 1);
+                        once!(?was, now = ?plan, "LARP_INDIRECT_PLAN=check: a kept plan differs from one made anew (said once; counted)");
+                    }
+                }
+                if planning.any() {
+                    self.b2.plans.put(key(self, p), plan);
+                }
+                (p, plan, false)
+            }
         };
-        if !matches_kind {
-            why(&format!(
-                "pipeline mismatch (compute {}, mesh {}, topology {})",
-                p.compute, p.mesh, self.topology
-            ));
-            return false;
-        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -7546,18 +7794,12 @@ impl State {
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
-        let based = if kind == DISPATCH && max == 1 && count.is_none() {
-            group_base(p)
-        } else {
-            None
-        };
-        let exempt = based
-            .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+        let based = if kind == DISPATCH && max == 1 && count.is_none() { plan.base } else { None };
+        let exempt = based.and(plan.exempt);
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        let (bounded, at, args_checked) = {
+        let (scratch, at, args_checked) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
@@ -7577,7 +7819,7 @@ impl State {
             // `LARP_DRAW_CLAMP`: a listed program's draw records clamped
             // into the scratch buffer, the title's count buffer kept (as
             // made if the clamp cannot take them, or they are too many).
-            let guarded = (kind != DISPATCH && crate::argscheck::clamps(p) && !crate::argscheck::clamp_refuses(stride, max))
+            let guarded = (plan.clamps && !crate::argscheck::clamp_refuses(stride, max))
                 .then(|| {
                     crate::indirect::bound_records(
                         list,
@@ -7589,17 +7831,27 @@ impl State {
                 })
                 .flatten();
             let unclamped = parts.is_none() && guarded.is_none();
-            let bounded = if parts.is_some() {
+            // (`LARP_BORROW_COPIES`: the title's own record is read in the
+            // copy's buffer as lent, which the list holds: no scratch.)
+            let scratch = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
             } else if guarded.is_some() {
                 guarded
+            } else if borrow_copies() {
+                None
             } else {
                 Some((args.buffer.clone(), offset))
             };
-            let Some((bounded, at)) = bounded else {
+            if scratch.is_none() && !unclamped {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
                 return false;
+            }
+            let (scratch, at) = match scratch {
+                Some((scratch, at)) => (Some(scratch), at),
+                None => (None, offset),
             };
+            #[cfg(feature = "diagnostics")]
+            let bounded: &ID3D12Resource = scratch.as_ref().unwrap_or(&args.buffer);
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
             // Diagnostics: whether a record executed as made by its count's
@@ -7607,13 +7859,13 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
+                crate::indirect::record_check(list, (bounded, at), tag.unwrap_or(u32::MAX))
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
             // `LARP_ARGS_CHECK`: a listed program's records and count, the
             // title's, read on the card (`crate::argscheck`).
-            let args_checked = kind != DISPATCH && crate::argscheck::checks(p) && {
+            let args_checked = plan.checks && {
                 let mut ring = list.args_checks();
                 ring.take(p, (kind, stride), counter.is_some(), list.notes_len()).is_some_and(|entry| {
                     let made = crate::indirect::record_check_draws(
@@ -7636,9 +7888,12 @@ impl State {
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
-            (bounded, at, args_checked)
+            (scratch, at, args_checked)
         };
+        let bounded: &ID3D12Resource = scratch.as_ref().unwrap_or(&args.buffer);
         let ran = match kind {
+            // (A kept plan's pipeline passed the checks of `prepare_for`.)
+            DRAW | INDEXED | MESH if planned => self.prepare_checked(list, p, kind == INDEXED),
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
             DISPATCH => self.bind(list, p, true),
@@ -7666,7 +7921,7 @@ impl State {
             };
             format!("kind {kind} max {max} stride {stride} args {arguments:#x} (host {host_args:#x}) {counted}")
         };
-        list.note_indirect((arguments, len, &args), counter.as_ref().map(|(s, at)| (*at, s)));
+        list.note_indirect((arguments, len, &args), counter.as_ref().map(|(s, at)| (*at, &**s)));
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let what = if crate::host::dred_on() {
@@ -7697,7 +7952,7 @@ impl State {
                     host_args,
                     count: counter.as_ref().map(|(s, c)| (*c, s.gpu(*c))),
                 };
-                Some((raw, crate::host::indirect_note((arguments, len, &args), counter.as_ref().map(|(s, at)| (*at, s)))))
+                Some((raw, crate::host::indirect_note((arguments, len, &args), counter.as_ref().map(|(s, at)| (*at, &**s)))))
             },
             || format!("{} {}", self.program_text("indirect"), detail()),
         );
@@ -7729,15 +7984,15 @@ impl State {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.list.ExecuteIndirect(&**signature, 1, bounded, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
                 list.list.ExecuteIndirect(
-                    &signature,
+                    &*signature,
                     max,
-                    &bounded,
+                    bounded,
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
@@ -7751,9 +8006,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            count_ran(true);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            count_ran(false);
         }
         true
     }
@@ -7848,20 +8103,63 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+fn host_signature(kind: u32, stride: u32) -> Option<Signature> {
     type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.
     thread_local! {
         static MINE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()));
+    let lend = borrow_copies();
+    let mine = MINE.with_borrow(|m| {
+        m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| if lend { Signature::lent(s) } else { Signature::held(s.clone()) })
+    });
     if mine.is_some() {
         return mine;
     }
     let signature = host_signature_made(kind, stride)?;
     MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
-    Some(signature)
+    Some(Signature::held(signature))
+}
+
+/// A host command signature of [`host_signature`]: held (a reference of
+/// its own, let go when dropped), or lent (`LARP_BORROW_COPIES`) with no
+/// count of the reference: the signatures every thread shares
+/// ([`host_signature_made`]) are never let go, so one lives as long as the
+/// process.
+struct Signature {
+    signature: std::mem::ManuallyDrop<ID3D12CommandSignature>,
+    held: bool,
+}
+
+impl Signature {
+    fn held(signature: ID3D12CommandSignature) -> Self {
+        Signature { signature: std::mem::ManuallyDrop::new(signature), held: true }
+    }
+
+    fn lent(signature: &ID3D12CommandSignature) -> Self {
+        // SAFETY: a second handle to a live object with no reference of its
+        // own, never released (`held` false): the object outlives it (above).
+        let signature = unsafe { ID3D12CommandSignature::from_raw(signature.as_raw()) };
+        Signature { signature: std::mem::ManuallyDrop::new(signature), held: false }
+    }
+}
+
+impl std::ops::Deref for Signature {
+    type Target = ID3D12CommandSignature;
+
+    fn deref(&self) -> &ID3D12CommandSignature {
+        &self.signature
+    }
+}
+
+impl Drop for Signature {
+    fn drop(&mut self) {
+        if self.held {
+            // SAFETY: held, and not used after.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.signature) };
+        }
+    }
 }
 
 /// [`host_signature`], from the signatures every thread shares.
@@ -9243,5 +9541,73 @@ mod table_word_tests {
 
         // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
         assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
+    }
+}
+
+#[cfg(test)]
+mod indirect_path_tests {
+    use super::{IndirectPlan, IndirectPlans, Noted, RECTANGLES, indirect_fits};
+
+    #[test]
+    fn a_plan_is_kept_by_its_whole_key() {
+        let mut plans = IndirectPlans::default();
+        let key = (0x1000, 0x2000, 1, 20, 4);
+        let plan = IndirectPlan { clamps: true, ..Default::default() };
+        assert_eq!(plans.get(&key), None);
+        plans.put(key, plan);
+        assert_eq!(plans.get(&key), Some(plan));
+        // Another host pipeline at the title pipeline's address, another
+        // kind, stride or topology: no plan.
+        assert_eq!(plans.get(&(0x1000, 0x2040, 1, 20, 4)), None);
+        assert_eq!(plans.get(&(0x1000, 0x2000, 0, 20, 4)), None);
+        assert_eq!(plans.get(&(0x1000, 0x2000, 1, 16, 4)), None);
+        assert_eq!(plans.get(&(0x1000, 0x2000, 1, 20, RECTANGLES)), None);
+        // A later plan of the same slot takes it; the first is asked anew.
+        let other = (0x1000 + 8 * 64, 0x3000, 1, 20, 4);
+        assert_eq!(IndirectPlans::slot(&other), IndirectPlans::slot(&key));
+        plans.put(other, IndirectPlan::default());
+        assert_eq!(plans.get(&key), None);
+        assert_eq!(plans.get(&other), Some(IndirectPlan::default()));
+    }
+
+    #[test]
+    fn an_indirect_execution_fits_its_kind_of_pipeline() {
+        const LIST: u32 = 4;
+        // (rects, compute, mesh)
+        let draw = (false, false, false);
+        for kind in [0, 1] {
+            assert!(indirect_fits(kind, LIST, false, draw));
+            assert!(!indirect_fits(kind, LIST, false, (false, true, false)));
+            assert!(!indirect_fits(kind, LIST, false, (false, false, true)));
+            // Rectangles: with the geometry stage, or made as triangles.
+            assert!(!indirect_fits(kind, RECTANGLES, false, draw));
+            assert!(indirect_fits(kind, RECTANGLES, true, draw));
+            assert!(indirect_fits(kind, RECTANGLES, false, (true, false, false)));
+        }
+        assert!(indirect_fits(10, LIST, false, (false, false, true)));
+        assert!(!indirect_fits(10, LIST, false, draw));
+        assert!(indirect_fits(2, LIST, false, (false, true, false)));
+        assert!(!indirect_fits(2, LIST, false, draw));
+        assert!(!indirect_fits(105, LIST, false, (false, true, false)));
+    }
+
+    #[test]
+    fn a_pipeline_is_noted_once_per_list() {
+        let mut noted = Noted::default();
+        let a = (0x4000, 0x5000, 0x6000);
+        assert!(!noted.seen(7, a));
+        assert!(noted.seen(7, a));
+        // Another root signature or name with the host pipeline: not the one noted.
+        assert!(!noted.seen(7, (0x4000, 0x5040, 0x6000)));
+        assert!(!noted.seen(7, (0x4000, 0x5000, 0x6040)));
+        assert!(!noted.seen(7, a));
+        // One of the same slot takes it.
+        let b = (0x4000 + 32 * 64, 0x5000, 0x6000);
+        assert!(!noted.seen(7, b));
+        assert!(!noted.seen(7, a));
+        // The list reset (another number): nothing is noted.
+        assert!(noted.seen(7, a));
+        assert!(!noted.seen(8, a));
+        assert!(noted.seen(8, a));
     }
 }

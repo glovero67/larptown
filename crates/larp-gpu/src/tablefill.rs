@@ -372,13 +372,21 @@ pub(crate) enum N {
     /// `LARP_LIST_CONST_REUSE`: constant views whose slot was taken again
     /// for the same buffer, offset and size.
     ConstReused,
+    /// `LARP_INDIRECT_PLAN`: indirect executions that took their pipeline's
+    /// kept plan; `LARP_PIPELINE_NOTE_FAST`: changes of pipeline whose
+    /// pipeline the list had noted and held already, with no lock taken.
+    IndirectPlanHit,
+    PipelineNoteFast,
     /// The check modes, counted at once and always (each a premise that
     /// must hold): `LARP_BIND_STANDS=check`'s binds with the last bind's
     /// key that still set something; `LARP_LIST_REFILL_FAST=check`'s fast
     /// builds compared with the walk, and those that differed;
     /// `LARP_LIST_CONST_REUSE=check`'s reuses compared with the view made
     /// anew, and those that differed; `LARP_DRED_LAZY=check`'s notes
-    /// compared, and those whose texts differed.
+    /// compared, and those whose texts differed;
+    /// `LARP_INDIRECT_PLAN=check`'s kept plans compared with one made
+    /// anew, and those that differed; `LARP_PIPELINE_NOTE_FAST=check`'s
+    /// skipped notes made anyway, and those the list had not had.
     BindStandBroken,
     RefillCompared,
     RefillDiffer,
@@ -386,6 +394,10 @@ pub(crate) enum N {
     ConstDiffer,
     DredLazyCompared,
     DredLazyDiffer,
+    IndirectPlanCompared,
+    IndirectPlanDiffer,
+    PipelineNoteCompared,
+    PipelineNoteDiffer,
     /// Fills whose layout has +10 or +12 set.
     OddLayouts,
 }
@@ -426,6 +438,10 @@ pub(crate) fn add(n: N, by: u64) {
             | N::ConstDiffer
             | N::DredLazyCompared
             | N::DredLazyDiffer
+            | N::IndirectPlanCompared
+            | N::IndirectPlanDiffer
+            | N::PipelineNoteCompared
+            | N::PipelineNoteDiffer
     ) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
@@ -512,7 +528,7 @@ fn census_text(v: &[f64; COUNTS]) -> String {
     format!(
         "; census: binds {:.0} (compute {:.0}), would stand {:.0}, stand broken {:.0}; entries: quick {:.0}, taken {:.0}, \
          const heap {:.0}, const at {:.0}, const kept {:.0}, view kept {:.0}, view made {:.0}, null {:.0}; refill fast \
-         {:.0}; const reused {:.0}",
+         {:.0}; const reused {:.0}; indirect plans kept {:.0}; pipeline notes skipped {:.0}",
         at(N::Binds),
         at(N::BindsCompute),
         at(N::BindWouldStand),
@@ -527,18 +543,22 @@ fn census_text(v: &[f64; COUNTS]) -> String {
         at(N::EntryNull),
         at(N::RefillFast),
         at(N::ConstReused),
+        at(N::IndirectPlanHit),
+        at(N::PipelineNoteFast),
     )
 }
 
 /// With a check mode on (`LARP_BIND_STANDS`, `LARP_LIST_REFILL_FAST`,
-/// `LARP_LIST_CONST_REUSE`, `LARP_DRED_LAZY` at `check`): the check
+/// `LARP_LIST_CONST_REUSE`, `LARP_DRED_LAZY`, `LARP_INDIRECT_PLAN`,
+/// `LARP_PIPELINE_NOTE_FAST` at `check`): the check
 /// counts since the start, said with each headline (the last one before the
 /// exit is the run's).
 pub(crate) fn checks_line() {
     let t = |n: N| TOTAL[n as usize].load(Relaxed);
     tracing::info!(
         "b2 checks since the start: bind stands broken {}; refill fast compared {} differ {}; const reuse compared {} \
-         differ {}; dred lazy compared {} differ {}",
+         differ {}; dred lazy compared {} differ {}; indirect plan compared {} differ {}; pipeline note compared {} \
+         differ {}",
         t(N::BindStandBroken),
         t(N::RefillCompared),
         t(N::RefillDiffer),
@@ -546,6 +566,10 @@ pub(crate) fn checks_line() {
         t(N::ConstDiffer),
         t(N::DredLazyCompared),
         t(N::DredLazyDiffer),
+        t(N::IndirectPlanCompared),
+        t(N::IndirectPlanDiffer),
+        t(N::PipelineNoteCompared),
+        t(N::PipelineNoteDiffer),
     );
 }
 
