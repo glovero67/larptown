@@ -347,6 +347,45 @@ pub(crate) enum N {
     RootConstantsSame,
     /// Draws and dispatches dropped for a table nothing described.
     Dropped,
+    /// How `crate::draw`'s `State::list_entry` found an entry's word: a
+    /// staged slot the list named already (`stage::quick`), a staged view
+    /// taken (`stage::take`), constants read in the heap view, constants
+    /// with a view made at a single slot (`raw_at`), a constant view's
+    /// place kept, a view's single slot kept, a view made at a single slot,
+    /// the null slot.
+    EntryQuick,
+    EntryTaken,
+    EntryConstHeap,
+    EntryConstAt,
+    EntryConstKept,
+    EntryViewKept,
+    EntryViewMade,
+    EntryNull,
+    /// `crate::draw`'s `State::bind`: binds, those of a dispatch, and
+    /// (`LARP_BIND_STANDS=check`) those whose key was the last bind's.
+    Binds,
+    BindsCompute,
+    BindWouldStand,
+    /// `LARP_LIST_REFILL_FAST`: transient builds whose fill's records were
+    /// the kept ones, with nothing built ([`crate::draw`]'s `State::stand`).
+    RefillFast,
+    /// `LARP_LIST_CONST_REUSE`: constant views whose slot was taken again
+    /// for the same buffer, offset and size.
+    ConstReused,
+    /// The check modes, counted at once and always (each a premise that
+    /// must hold): `LARP_BIND_STANDS=check`'s binds with the last bind's
+    /// key that still set something; `LARP_LIST_REFILL_FAST=check`'s fast
+    /// builds compared with the walk, and those that differed;
+    /// `LARP_LIST_CONST_REUSE=check`'s reuses compared with the view made
+    /// anew, and those that differed; `LARP_DRED_LAZY=check`'s notes
+    /// compared, and those whose texts differed.
+    BindStandBroken,
+    RefillCompared,
+    RefillDiffer,
+    ConstCompared,
+    ConstDiffer,
+    DredLazyCompared,
+    DredLazyDiffer,
     /// Fills whose layout has +10 or +12 set.
     OddLayouts,
 }
@@ -376,7 +415,18 @@ const TOGETHER: u32 = 256;
 /// build, or with the card's time). What is rare and says a premise is
 /// wrong is counted at once, always.
 pub(crate) fn add(n: N, by: u64) {
-    if matches!(n, N::Dropped | N::OddLayouts) {
+    if matches!(
+        n,
+        N::Dropped
+            | N::OddLayouts
+            | N::BindStandBroken
+            | N::RefillCompared
+            | N::RefillDiffer
+            | N::ConstCompared
+            | N::ConstDiffer
+            | N::DredLazyCompared
+            | N::DredLazyDiffer
+    ) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
     }
@@ -453,7 +503,50 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootConstants),
         at(N::RootConstantsSame),
         carry_check_text(v),
+    ) + &census_text(v)
+}
+
+/// The census of the bind path (PLAN-B2 S0b), for [`text`].
+fn census_text(v: &[f64; COUNTS]) -> String {
+    let at = |n: N| v[n as usize];
+    format!(
+        "; census: binds {:.0} (compute {:.0}), would stand {:.0}, stand broken {:.0}; entries: quick {:.0}, taken {:.0}, \
+         const heap {:.0}, const at {:.0}, const kept {:.0}, view kept {:.0}, view made {:.0}, null {:.0}; refill fast \
+         {:.0}; const reused {:.0}",
+        at(N::Binds),
+        at(N::BindsCompute),
+        at(N::BindWouldStand),
+        at(N::BindStandBroken),
+        at(N::EntryQuick),
+        at(N::EntryTaken),
+        at(N::EntryConstHeap),
+        at(N::EntryConstAt),
+        at(N::EntryConstKept),
+        at(N::EntryViewKept),
+        at(N::EntryViewMade),
+        at(N::EntryNull),
+        at(N::RefillFast),
+        at(N::ConstReused),
     )
+}
+
+/// With a check mode on (`LARP_BIND_STANDS`, `LARP_LIST_REFILL_FAST`,
+/// `LARP_LIST_CONST_REUSE`, `LARP_DRED_LAZY` at `check`): the check
+/// counts since the start, said with each headline (the last one before the
+/// exit is the run's).
+pub(crate) fn checks_line() {
+    let t = |n: N| TOTAL[n as usize].load(Relaxed);
+    tracing::info!(
+        "b2 checks since the start: bind stands broken {}; refill fast compared {} differ {}; const reuse compared {} \
+         differ {}; dred lazy compared {} differ {}",
+        t(N::BindStandBroken),
+        t(N::RefillCompared),
+        t(N::RefillDiffer),
+        t(N::ConstCompared),
+        t(N::ConstDiffer),
+        t(N::DredLazyCompared),
+        t(N::DredLazyDiffer),
+    );
 }
 
 /// The check's counts, for [`text`].

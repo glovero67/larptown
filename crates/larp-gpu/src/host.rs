@@ -3717,7 +3717,7 @@ pub(crate) struct HostList {
     /// The texts of the markers `note_op` and `note_program` set, in order
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
-    notes: Mutex<Vec<Note>>,
+    notes: Mutex<Notes>,
     /// `LARP_ARGS_CHECK`: the ring of the list's record checks and what
     /// they checked (`crate::argscheck`).
     args_checks: Mutex<crate::argscheck::OnList>,
@@ -3751,12 +3751,117 @@ const LEASE_BEHIND: usize = 2;
 pub(crate) const STAMPS: u32 = 4096;
 
 /// A marker's text and the host range its command reads.
-type Note = (String, Option<(u64, u64)>);
+type Note = (NoteText, Option<(u64, u64)>);
+
+/// A marker's text: made when noted, or (`LARP_DRED_LAZY`, [`dred_lazy`])
+/// the program note's numbers, its text made by [`NoteText::text`] when a
+/// report reads it.
+pub(crate) enum NoteText {
+    Text(String),
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    Program {
+        /// `dispatch`, `mesh`, `draw`, `indexed` or `indirect`.
+        kind: &'static str,
+        /// The pipeline's name, its place in [`Notes::names`]
+        /// ([`NO_NAME`]: no host pipeline).
+        name: u32,
+        indirect: Option<(IndirectRaw, IndirectNote)>,
+    },
+}
+
+/// [`NoteText::Program`] of no host pipeline.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+const NO_NAME: u32 = u32::MAX;
+
+/// What an indirect execution's note says beside its program
+/// (`crate::draw`'s `execute_indirect`), as numbers: its kind, records,
+/// stride, the host address of its records, and of its count if it has one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IndirectRaw {
+    pub(crate) kind: u32,
+    pub(crate) max: u32,
+    pub(crate) stride: u32,
+    pub(crate) args: u64,
+    pub(crate) host_args: u64,
+    pub(crate) count: Option<(u64, u64)>,
+}
+
+/// The text of a draw's program note, as a build without diagnostics makes
+/// it at the draw (`crate::draw`'s `program_text` and the indirect
+/// execution's detail): one function for the lazy note and its check.
+pub(crate) fn program_note_text(kind: &str, name: Option<&str>, indirect: Option<&IndirectRaw>) -> String {
+    let mut text = match name {
+        Some(name) => format!("{kind} {name}"),
+        None => kind.to_owned(),
+    };
+    if let Some(i) = indirect {
+        let counted = match i.count {
+            Some((c, host)) => format!("count {c:#x} (host {host:#x})"),
+            None => "no count".to_owned(),
+        };
+        text.push_str(&format!(
+            " kind {} max {} stride {} args {:#x} (host {:#x}) {counted}",
+            i.kind, i.max, i.stride, i.args, i.host_args
+        ));
+    }
+    text
+}
+
+impl NoteText {
+    /// The marker's text, with `names` the list's pipeline names.
+    fn text<'a>(&'a self, names: &[String]) -> std::borrow::Cow<'a, str> {
+        match self {
+            NoteText::Text(t) => std::borrow::Cow::Borrowed(t),
+            NoteText::Program { kind, name, indirect } => std::borrow::Cow::Owned(program_note_text(
+                kind,
+                names.get(*name as usize).map(String::as_str),
+                indirect.as_ref().map(|(raw, _)| raw),
+            )),
+        }
+    }
+}
+
+/// A list's notes ([`HostList::notes`]), with the pipeline names its lazy
+/// notes name ([`NoteText::Program`]) and the last one taken: the host
+/// pipeline's address and its place in `names`.
+#[derive(Default)]
+struct Notes {
+    list: Vec<Note>,
+    names: Vec<String>,
+    last: (usize, u32),
+}
+
+impl std::ops::Deref for Notes {
+    type Target = Vec<Note>;
+    fn deref(&self) -> &Vec<Note> {
+        &self.list
+    }
+}
+
+impl std::ops::DerefMut for Notes {
+    fn deref_mut(&mut self) -> &mut Vec<Note> {
+        &mut self.list
+    }
+}
+
+impl Notes {
+    /// The text of note `i`.
+    fn text(&self, i: usize) -> std::borrow::Cow<'_, str> {
+        self.list[i].0.text(&self.names)
+    }
+
+    /// Emptied with the list (its names too).
+    fn reset(&mut self) {
+        self.list.clear();
+        self.names.clear();
+        self.last = (0, 0);
+    }
+}
 
 /// An indirect execution's note's place among a list's notes, the title
 /// addresses of its records, their bytes, and its count's, with the host
 /// copies the card reads them from (`HostList::note_indirect`).
-struct IndirectNote {
+pub(crate) struct IndirectNote {
     note: u32,
     args: u64,
     bytes: u64,
@@ -4322,6 +4427,46 @@ fn budget_words() -> usize {
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DRED"))
+}
+
+/// A switch that is off, on (`1`, `on`, `true`, `yes`) or in its check
+/// mode (`check`): [`Mode::Off`] when unset, off or another word (warned).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Off,
+    On,
+    Check,
+}
+
+impl Mode {
+    /// Reads `name` from the environment (once per caller's cache).
+    pub(crate) fn read(name: &str) -> Mode {
+        match larp_core::switch::word(name, &["1", "on", "true", "yes", "check", "0", "off", "false", "no"]) {
+            Some("check") => Mode::Check,
+            Some("1" | "on" | "true" | "yes") => Mode::On,
+            _ => Mode::Off,
+        }
+    }
+
+    pub(crate) fn any(self) -> bool {
+        self != Mode::Off
+    }
+}
+
+/// `LARP_DRED_LAZY` (with `LARP_D3D12_DRED`, a build without diagnostics):
+/// a draw's note keeps the numbers its text is made of, and the marker a
+/// fixed text; the text is made when a report reads it ([`NoteText`]).
+/// `check`: both made at every note, and the texts compared
+/// (`crate::tablefill::N::DredLazyDiffer`).
+pub(crate) fn dred_lazy() -> Mode {
+    static ON: OnceLock<Mode> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let mode = Mode::read("LARP_DRED_LAZY");
+        if mode.any() {
+            tracing::info!(?mode, dred = dred_on(), "LARP_DRED_LAZY: draw notes for device-removed data made at report time");
+        }
+        mode
+    })
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -11977,8 +12122,8 @@ impl Host {
                                 tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
                                 // (all of them: the one the card stopped in may be the
                                 // list's first, as vkd3d-proton's breadcrumbs showed)
-                                for note in notes.iter().take(400) {
-                                    tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                for i in 0..notes.len().min(400) {
+                                    tracing::warn!("  unfinished list {n} command: {}", notes.text(i).chars().take(6000).collect::<String>());
                                 }
                             }
                             wait_long(self.event, "a host submission");
@@ -12249,7 +12394,7 @@ impl Host {
                             .zip(notes.iter())
                             .map(|((at, _), (note, range))| {
                                 let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
+                                (at as u32, format!("{}{}", note.text(&notes.names), place.unwrap_or_default()))
                             })
                             .collect()
                     });
@@ -12485,7 +12630,7 @@ impl HostList {
                 // ...}`, which the sums by placement read): a dispatch's
                 // note runs to thousands of characters, and cut at 300
                 // those sums saw only the shortest notes.
-                let full = &notes[i].0;
+                let full = notes.text(i);
                 let mut text: String = full.chars().take(300).collect();
                 if text.len() < full.len()
                     && let Some(at) = full.rfind(" {mem ")
@@ -12640,7 +12785,7 @@ impl HostList {
             // in the common state again.
             (c.1, c.2) = (0, false);
         }
-        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.notes.lock().unwrap_or_else(|e| e.into_inner()).reset();
         if crate::argscheck::on() {
             self.args_checks.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -13116,11 +13261,62 @@ impl HostList {
     /// notes the whole command in a diagnostics build. Called where that
     /// is, so the report reads the two alike; with nothing else noted, a
     /// command of the layer's own has no marker before it.
+    ///
+    /// With `LARP_DRED_LAZY` ([`dred_lazy`]) the note keeps `kind`, the
+    /// pipeline's name (`pipeline`: the host pipeline's address and name,
+    /// taken into the list's names when it is another than the last note's)
+    /// and an indirect execution's numbers and copies (`indirect`), and the
+    /// marker a fixed text; `what` is made only by the check, which compares
+    /// it with the note's text.
     #[cfg(not(feature = "diagnostics"))]
-    pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
-        if dred_on() {
-            self.marker(what(), None);
+    pub(crate) fn note_program<'p>(
+        &self,
+        kind: &'static str,
+        pipeline: impl FnOnce() -> Option<(usize, &'p str)>,
+        indirect: impl FnOnce() -> Option<(IndirectRaw, IndirectNote)>,
+        what: impl FnOnce() -> String,
+    ) {
+        if !dred_on() {
+            return;
         }
+        let mode = dred_lazy();
+        if mode == Mode::Off {
+            self.marker(what(), None);
+            return;
+        }
+        let pipeline = pipeline();
+        let indirect = indirect();
+        let mut notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+        let name = match pipeline {
+            None => NO_NAME,
+            Some((at, _)) if notes.last.0 == at => notes.last.1,
+            Some((at, name)) => {
+                let i = notes.names.len() as u32;
+                notes.names.push(name.to_owned());
+                notes.last = (at, i);
+                i
+            }
+        };
+        let at = notes.len() as u32;
+        let note = NoteText::Program { kind, name, indirect: indirect.map(|(raw, n)| (raw, IndirectNote { note: at, ..n })) };
+        if mode == Mode::Check {
+            use crate::tablefill::{N, add};
+            let eager = what();
+            let lazy = note.text(&notes.names);
+            add(N::DredLazyCompared, 1);
+            if lazy != eager.as_str() {
+                add(N::DredLazyDiffer, 1);
+                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(%eager, %lazy, "LARP_DRED_LAZY=check: a lazy note's text differs (the first 8 are said)");
+                }
+            }
+        }
+        // One fixed text: the report pairs markers with notes by order.
+        const TEXT: [u16; 2] = [b'p' as u16, 0];
+        // SAFETY: an open list; the marker is copied when recorded.
+        unsafe { self.list.SetMarker(0, Some(TEXT.as_ptr().cast()), 4) };
+        notes.push((note, None));
     }
 
     /// With device-removed data on, just before the note of an indirect
@@ -13132,18 +13328,15 @@ impl HostList {
         (args, bytes, args_copy): (u64, u64, &std::sync::Arc<crate::shadow::Shadow>),
         count: Option<(u64, &std::sync::Arc<crate::shadow::Shadow>)>,
     ) {
-        if !dred_on() {
+        // (A lazy note keeps its own: `HostList::note_program`.)
+        if !dred_on() || (cfg!(not(feature = "diagnostics")) && dred_lazy().any()) {
             return;
         }
         let note = self.notes_len();
-        self.indirect_notes.lock().unwrap_or_else(|e| e.into_inner()).push(IndirectNote {
-            note,
-            args,
-            bytes,
-            count: count.map(|(at, _)| at),
-            args_copy: args_copy.clone(),
-            count_copy: count.map(|(_, c)| c.clone()),
-        });
+        self.indirect_notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(IndirectNote { note, ..indirect_note((args, bytes, args_copy), count) });
     }
 
     /// The notes the list has so far (with device-removed data on, one per
@@ -13158,47 +13351,76 @@ impl HostList {
     /// range no longer there is said, not read).
     fn indirect_bytes(&self, note: u32) -> String {
         let notes = self.indirect_notes.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(n) = notes.iter().find(|n| n.note == note) else {
-            return String::new();
-        };
-        let mut text = String::new();
-        let len = n.bytes.min(256) as usize;
-        // The title's memory, then the host copy where the CPU maps the
-        // bytes the card read.
+        if let Some(n) = notes.iter().find(|n| n.note == note) {
+            return indirect_note_text(n);
+        }
+        drop(notes);
+        // A lazy note keeps its execution's copies itself.
+        let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+        match notes.get(note as usize) {
+            Some((NoteText::Program { indirect: Some((_, n)), .. }, _)) => indirect_note_text(n),
+            _ => String::new(),
+        }
+    }
+}
+
+/// An indirect execution's note ([`HostList::note_indirect`]) of the
+/// list's first note: the caller places it.
+pub(crate) fn indirect_note(
+    (args, bytes, args_copy): (u64, u64, &std::sync::Arc<crate::shadow::Shadow>),
+    count: Option<(u64, &std::sync::Arc<crate::shadow::Shadow>)>,
+) -> IndirectNote {
+    IndirectNote {
+        note: 0,
+        args,
+        bytes,
+        count: count.map(|(at, _)| at),
+        args_copy: args_copy.clone(),
+        count_copy: count.map(|(_, c)| c.clone()),
+    }
+}
+
+/// [`HostList::indirect_bytes`] of one indirect execution's note.
+fn indirect_note_text(n: &IndirectNote) -> String {
+    let mut text = String::new();
+    let len = n.bytes.min(256) as usize;
+    // The title's memory, then the host copy where the CPU maps the
+    // bytes the card read.
+    let places = [
+        ("title CPU-side bytes (may differ from what the GPU fetched)", Some(n.args)),
+        ("host copy through its mapping", n.args_copy.mapped_at(n.args)),
+    ];
+    for (what, at) in places {
+        let Some(at) = at else { continue };
+        match title_bytes(at, len) {
+            Some(b) => text.push_str(&format!(
+                "; its records, {what}, at {at:#x} (the first {len} of {} bytes, as words): {}",
+                n.bytes,
+                words_text(&b)
+            )),
+            None => text.push_str(&format!("; its records, {what}, at {at:#x}: not readable")),
+        }
+    }
+    if let Some(count) = n.count {
         let places = [
-            ("title CPU-side bytes (may differ from what the GPU fetched)", Some(n.args)),
-            ("host copy through its mapping", n.args_copy.mapped_at(n.args)),
+            ("title CPU-side", Some(count)),
+            ("host copy", n.count_copy.as_ref().and_then(|c| c.mapped_at(count))),
         ];
         for (what, at) in places {
             let Some(at) = at else { continue };
-            match title_bytes(at, len) {
+            match title_bytes(at, 4) {
                 Some(b) => text.push_str(&format!(
-                    "; its records, {what}, at {at:#x} (the first {len} of {} bytes, as words): {}",
-                    n.bytes,
-                    words_text(&b)
+                    "; its count, {what}, at {at:#x}: {}",
+                    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
                 )),
-                None => text.push_str(&format!("; its records, {what}, at {at:#x}: not readable")),
+                None => text.push_str(&format!("; its count, {what}, at {at:#x}: not readable")),
             }
         }
-        if let Some(count) = n.count {
-            let places = [
-                ("title CPU-side", Some(count)),
-                ("host copy", n.count_copy.as_ref().and_then(|c| c.mapped_at(count))),
-            ];
-            for (what, at) in places {
-                let Some(at) = at else { continue };
-                match title_bytes(at, 4) {
-                    Some(b) => text.push_str(&format!(
-                        "; its count, {what}, at {at:#x}: {}",
-                        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-                    )),
-                    None => text.push_str(&format!("; its count, {what}, at {at:#x}: not readable")),
-                }
-            }
-        }
-        text
     }
+    text
+}
 
+impl HostList {
     /// A marker command with `what` as its text, and the text kept in the
     /// order recorded: the runtime's history of a list has the marker
     /// commands and not their texts, so the k-th marker is the k-th note.
@@ -13212,7 +13434,7 @@ impl HostList {
         self.notes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((what, range));
+            .push((NoteText::Text(what), range));
     }
 
     /// Records a title PIX `SetMarker` with UTF-16LE NUL-terminated `name`.
@@ -13244,7 +13466,7 @@ impl HostList {
             }
         });
         if let Some(mut notes) = notes {
-            notes.push((text.into_owned(), None));
+            notes.push((NoteText::Text(text.into_owned()), None));
         }
     }
 
@@ -14874,8 +15096,8 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
             );
             #[cfg(feature = "diagnostics")]
             if i < noted {
-                for note in notes.iter().take(400) {
-                    say!("{what}, submission {}, list {n} command: {}", f.number, note.0.chars().take(6000).collect::<String>());
+                for j in 0..notes.len().min(400) {
+                    say!("{what}, submission {}, list {n} command: {}", f.number, notes.text(j).chars().take(6000).collect::<String>());
                 }
             }
         }
@@ -15923,6 +16145,9 @@ impl Meter {
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );
+            if dred_lazy() == Mode::Check || crate::draw::b2_checks() {
+                crate::tablefill::checks_line();
+            }
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 let line = card_memory_line(groups);
                 // Kept for the summary a crashed run ends with.
@@ -19348,8 +19573,8 @@ fn last_notes(runs: &[&HostList]) -> String {
     let mut text = String::new();
     for (i, r) in runs.iter().enumerate() {
         let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-        for (n, _) in notes.iter().rev().take(6).rev() {
-            text.push_str(&format!("; list {i} of {}, of its {}: {n}", runs.len(), notes.len()));
+        for k in notes.len().saturating_sub(6)..notes.len() {
+            text.push_str(&format!("; list {i} of {}, of its {}: {}", runs.len(), notes.len(), notes.text(k)));
         }
     }
     text
@@ -19451,6 +19676,83 @@ fn words_text(bytes: &[u8]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod dred_lazy_tests {
+    use super::*;
+
+    /// The texts `crate::draw` makes at the draw in a build without
+    /// diagnostics (`program_text` and the indirect execution's detail),
+    /// with the same format strings.
+    fn eager(kind: &str, name: Option<&str>) -> String {
+        match name {
+            Some(name) => format!("{kind} {name}"),
+            None => kind.to_owned(),
+        }
+    }
+
+    fn eager_indirect(name: Option<&str>, i: &IndirectRaw) -> String {
+        let (kind, max, stride, arguments, host_args) = (i.kind, i.max, i.stride, i.args, i.host_args);
+        let counted = match i.count {
+            Some((c, host)) => format!("count {c:#x} (host {:#x})", host),
+            None => "no count".to_owned(),
+        };
+        let detail = format!("kind {kind} max {max} stride {stride} args {arguments:#x} (host {host_args:#x}) {counted}");
+        format!("{} {}", eager("indirect", name), detail)
+    }
+
+    /// A lazy note's text as a report reads it (an indirect execution's
+    /// copies are not read by the text, only its numbers).
+    fn lazy(kind: &'static str, name: Option<&str>, indirect: Option<IndirectRaw>) -> String {
+        let mut names = vec!["another pipeline".to_owned()];
+        let name = match name {
+            Some(n) => {
+                names.push(n.to_owned());
+                1
+            }
+            None => NO_NAME,
+        };
+        match indirect {
+            None => NoteText::Program { kind, name, indirect: None }.text(&names).into_owned(),
+            Some(raw) => program_note_text(kind, names.get(name as usize).map(String::as_str), Some(&raw)),
+        }
+    }
+
+    #[test]
+    fn lazy_text_is_the_eager_text() {
+        for kind in ["draw", "indexed", "mesh", "dispatch"] {
+            for name in [Some("vs 0123456789abcdef ps fedcba9876543210"), None] {
+                assert_eq!(lazy(kind, name, None), eager(kind, name), "{kind} {name:?}");
+            }
+        }
+        let counted = IndirectRaw {
+            kind: 1,
+            max: 64,
+            stride: 20,
+            args: 0x1_2345_6780,
+            host_args: 0xff00_0000_0040,
+            count: Some((0x1_2345_9000, 0xff00_0000_3000)),
+        };
+        let uncounted = IndirectRaw { kind: 2, max: 1, stride: 12, count: None, ..counted };
+        for raw in [counted, uncounted] {
+            for name in [Some("cs 0123456789abcdef"), None] {
+                assert_eq!(lazy("indirect", name, Some(raw)), eager_indirect(name, &raw), "{raw:?} {name:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_note_reads_as_its_text() {
+        let mut notes = Notes::default();
+        notes.push((NoteText::Text("pix: frame".to_owned()), None));
+        notes.names.push("ps 1".to_owned());
+        notes.push((NoteText::Program { kind: "draw", name: 0, indirect: None }, None));
+        assert_eq!(notes.text(0), "pix: frame");
+        assert_eq!(notes.text(1), "draw ps 1");
+        notes.reset();
+        assert!(notes.is_empty() && notes.names.is_empty());
+    }
 }
 
 #[cfg(test)]
