@@ -16783,12 +16783,19 @@ impl Meter {
             }
         }
         if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
+            // `LARP_WINDOW_NAME` replaces the title's own window text when set.
+            let named = std::env::var("LARP_WINDOW_NAME").ok().filter(|s| !s.is_empty());
+            self.caption = Some(match named {
+                Some(name) => name.encode_utf16().collect(),
+                None => {
+                    // The window's own text, read without a message.
+                    let mut buffer = vec![0u16; 512];
+                    // SAFETY: a window handle and a buffer of that length.
+                    let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
+                    buffer.truncate(n.max(0) as usize);
+                    buffer
+                }
+            });
         }
         let Some(caption) = &self.caption else { return };
         let text = format!(" | LarpCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
