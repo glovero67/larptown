@@ -281,8 +281,19 @@ pub(super) fn wait_written(epoch: u64) {
         }
         std::hint::spin_loop();
     }
+    // `LARP_FEED_BACKOFF=1`: after 256 yields, 1 ms sleeps, so a submitting
+    // thread of higher priority cannot starve a lower-priority writer that is
+    // finishing its copy (Windows priority inversion). Default: yields only.
+    static BACKOFF: OnceLock<bool> = OnceLock::new();
+    let backoff = *BACKOFF.get_or_init(|| std::env::var_os("LARP_FEED_BACKOFF").is_some_and(|v| v == "1"));
+    let mut yields = 0u32;
     while writing.load(Acquire) != 0 {
-        std::thread::yield_now();
+        if backoff && yields >= 256 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        } else {
+            yields += 1;
+            std::thread::yield_now();
+        }
     }
 }
 
