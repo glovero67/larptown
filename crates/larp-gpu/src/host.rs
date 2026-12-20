@@ -8952,7 +8952,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::asyncres::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     graphics_sent(ECL_AHEAD_UPLOADS);
                     Ok(())
                 })?;
@@ -9031,7 +9031,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::asyncres::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     graphics_sent(ECL_AHEAD_UPLOADS);
                     Ok(())
                 })?;
@@ -9174,7 +9174,7 @@ impl Host {
                             emit_run(&list, r_idx, &mut local);
                         }
                         list.Close()?;
-                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        crate::asyncres::execute(&self.copy_queue, &[Some(list.cast()?)]);
                         Ok(())
                     })
                 };
@@ -9205,7 +9205,7 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, r_idx, &mut local);
                     list.Close()?;
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::asyncres::execute(&self.copy_queue, &[Some(list.cast()?)]);
                     Ok(())
                 })
             };
@@ -9454,7 +9454,7 @@ impl Host {
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        crate::asyncres::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                         graphics_sent(ECL_TEXTURES);
                         Ok(())
                     })?;
@@ -9656,7 +9656,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::asyncres::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     graphics_sent(ECL_MIPS);
                     Ok(())
                 })?;
@@ -9747,7 +9747,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::asyncres::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     graphics_sent(ECL_OBJECTS);
                     Ok(())
                 })?;
@@ -10118,7 +10118,7 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        crate::asyncres::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                         graphics_sent(ECL_CARD_BEFORE);
                         Ok(())
                     })?;
@@ -10157,7 +10157,7 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        crate::asyncres::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                         graphics_sent(ECL_CARD_BEFORE);
                         Ok(())
                     })?;
@@ -10414,7 +10414,7 @@ impl Host {
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
-                graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+                crate::asyncres::execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
                 graphics_sent(ECL_READ_BACK);
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
@@ -10565,7 +10565,7 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
-                graphics.ExecuteCommandLists(&lists);
+                crate::asyncres::execute(graphics, &lists);
                 graphics_sent(ECL_READ_BACK);
                 graphics.Signal(&fence, sent)?;
                 {
@@ -11006,7 +11006,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    crate::asyncres::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     graphics_sent(ECL_READ_BACK);
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
@@ -11213,7 +11213,7 @@ impl Host {
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            unsafe { crate::asyncres::execute(&self.queues[queue], lists) };
             if queue == crate::queues::GRAPHICS {
                 graphics_sent(origin);
             }
@@ -11252,7 +11252,7 @@ impl Host {
         for &end in ends {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            unsafe { crate::asyncres::execute(&self.queues[queue], &lists[start..end]) };
             if queue == crate::queues::GRAPHICS {
                 graphics_sent(origin);
             }
@@ -11465,7 +11465,7 @@ impl Host {
             // the textures are live (see above).
             unsafe {
                 list.Close()?;
-                self.queues[GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                crate::asyncres::execute(&self.queues[GRAPHICS], &[Some(list.cast()?)]);
                 graphics_sent(ECL_MOVED);
             }
             lease.closed();
@@ -11776,7 +11776,7 @@ impl Host {
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
-            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+            crate::asyncres::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
             graphics_sent(ECL_FRAMEGEN);
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
         }

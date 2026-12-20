@@ -2422,6 +2422,15 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    // A texture the title only reads is created not resident and handed to
+    // the paging queue, the host queues waiting for it (`crate::asyncres`,
+    // `LARP_ASYNC_RESIDENT`): its creation does not wait for the paging on
+    // this thread. (No flag without the switch.)
+    let heap_flags = std::cell::Cell::new(if crate::asyncres::read_only(d.flags) {
+        crate::asyncres::heap_flag(&host.device)
+    } else {
+        D3D12_HEAP_FLAG_NONE
+    });
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2468,7 +2477,7 @@ fn host_texture(
         let made = unsafe {
             device.CreateCommittedResource3(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                heap_flags.get(),
                 &desc1,
                 D3D12_BARRIER_LAYOUT(state as i32),
                 clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
@@ -2480,6 +2489,12 @@ fn host_texture(
         made.map(|()| texture)
     };
     let mut made = make(&casts);
+    // A host that refuses a texture not resident makes it resident, as
+    // without the switch.
+    if heap_flags.get() != D3D12_HEAP_FLAG_NONE && !matches!(made, Ok(Some(_))) {
+        heap_flags.set(D3D12_HEAP_FLAG_NONE);
+        made = make(&casts);
+    }
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
         crate::formatviews::add(crate::formatviews::N::Failed, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -2493,6 +2508,17 @@ fn host_texture(
             );
         });
         casts.clear();
+        made = make(&casts);
+    }
+    // Not resident: to the paging queue before anything else sees it; where
+    // that is refused, made again, resident.
+    if heap_flags.get() != D3D12_HEAP_FLAG_NONE
+        && !pooled.get()
+        && let Ok(Some(t)) = &made
+        && !crate::asyncres::enqueue(&host.device, t)
+    {
+        drop(made);
+        heap_flags.set(D3D12_HEAP_FLAG_NONE);
         made = make(&casts);
     }
     match made {

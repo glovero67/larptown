@@ -23,6 +23,7 @@ mod aftermath;
 mod allocators;
 mod heappass;
 mod argscheck;
+mod asyncres;
 mod askwhy;
 mod texheap;
 mod texreuse;

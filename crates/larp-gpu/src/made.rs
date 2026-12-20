@@ -58,4 +58,5 @@ pub(crate) fn log(frames: f64) {
         sites.len(),
         said.join(", ")
     );
+    crate::asyncres::log();
 }
