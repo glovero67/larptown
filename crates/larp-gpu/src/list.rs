@@ -114,9 +114,12 @@ struct List {
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
+    /// Both boxed: a submission takes them, and what they hold inline
+    /// (bound views and roots; a host list's own state) is kilobytes that
+    /// would be copied at every hand-over.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
-    host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    host: Option<Box<crate::host::HostList>>,
+    state: std::sync::Mutex<Box<crate::draw::State>>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -161,7 +164,7 @@ impl Drop for List {
 /// at, then the host list that runs once they are met.
 struct Part {
     waits: Vec<ValueWait>,
-    host: crate::host::HostList,
+    host: Box<crate::host::HostList>,
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -233,7 +236,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    unsafe { (*this.cast::<List>()).host.as_deref() }
 }
 
 /// The title recorded a call of kind `kind` (`crate::host::RECORDED_`)
@@ -257,7 +260,7 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     // SAFETY: the title passes one of our lists, closed: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+    list.earlier.iter().map(|p| &*p.host).chain(list.host.as_deref()).collect()
 }
 
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
@@ -291,11 +294,11 @@ pub(crate) fn with_recording<R>(
 /// With it go the upload memory and the dynamic descriptor slots its
 /// commands name, kept until it has run.
 pub(crate) struct Detached {
-    host: crate::host::HostList,
+    host: Box<crate::host::HostList>,
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    _state: Option<Box<crate::draw::State>>,
 }
 
 impl Detached {
@@ -306,7 +309,7 @@ impl Detached {
 
 /// A host list that has run and waits to be used again, and the bytes of
 /// upload memory it keeps.
-struct Idle(crate::host::HostList, u64);
+struct Idle(Box<crate::host::HostList>, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -338,10 +341,10 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync::Mutex::new(Vec::new());
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
+fn spare_state() -> Box<crate::draw::State> {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
@@ -355,7 +358,7 @@ fn host_kind(this: This) -> usize {
 /// A host list of `kind` that has run and was given back ([`IDLE`]), if one
 /// is kept: the one given back last (all are of one kind unless the host's
 /// compute queue is a compute queue, `crate::queues::real_compute`).
-fn idle_list(kind: usize) -> Option<crate::host::HostList> {
+fn idle_list(kind: usize) -> Option<Box<crate::host::HostList>> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
     let at = idle.0.iter().rposition(|Idle(list, _)| list.kind() == kind)?;
     let Idle(list, bytes) = idle.0.swap_remove(at);
@@ -365,14 +368,14 @@ fn idle_list(kind: usize) -> Option<crate::host::HostList> {
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list(kind: usize) -> Option<crate::host::HostList> {
+fn fresh_list(kind: usize) -> Option<Box<crate::host::HostList>> {
     match idle_list(kind) {
         Some(list) => {
             list.open();
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list_of(true, kind).ok()?;
+            let mut list = Box::new(h.new_list_of(true, kind).ok()?);
             list.mark_title();
             Some(list)
         }),
@@ -383,10 +386,10 @@ fn fresh_list(kind: usize) -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list(kind: usize) -> Option<crate::host::HostList> {
+fn spare_list(kind: usize) -> Option<Box<crate::host::HostList>> {
     idle_list(kind).or_else(|| {
         crate::host::host().and_then(|h| {
-            let mut list = h.new_list_of(false, kind).ok()?;
+            let mut list = Box::new(h.new_list_of(false, kind).ok()?);
             list.mark_title();
             Some(list)
         })
@@ -515,7 +518,7 @@ fn cut_with(
     this: This,
     wait: ValueWait,
     forward_pix: bool,
-    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+    make_fresh: impl FnOnce() -> Option<Box<crate::host::HostList>>,
 ) {
     waited_at(&wait);
     if this.is_null() {
@@ -626,7 +629,7 @@ fn end_at_write_with(
     what: Written,
     bytes: usize,
     forward_pix: bool,
-    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
+    make_fresh: impl FnOnce() -> Option<Box<crate::host::HostList>>,
 ) {
     use crate::queues::{WRITE_ENDED, WRITE_JOINED, WRITE_NO_LIST, write};
     // SAFETY: the title passes one of our lists; a list is recorded by one
@@ -951,7 +954,8 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         host: crate::host::host().and_then(|h| match h.new_list_of(true, crate::queues::list_kind(kind)) {
-            Ok(mut list) => {
+            Ok(list) => {
+                let mut list = Box::new(list);
                 list.mark_title();
                 Some(list)
             }
@@ -961,7 +965,7 @@ fn new_list(
             }
         }),
         state: {
-            let mut state = crate::draw::State::default();
+            let mut state = Box::<crate::draw::State>::default();
             state.set_pipeline(pipeline);
             std::sync::Mutex::new(state)
         },
@@ -3080,7 +3084,7 @@ mod pix_table_tests {
             pipeline_shadow: [0; 8],
             newer: [0; 256],
             uploads: Default::default(),
-            host: Some(host),
+            host: Some(Box::new(host)),
             state: Default::default(),
             earlier: Vec::new(),
             gate: Vec::new(),
@@ -3147,7 +3151,7 @@ mod pix_table_tests {
             reference: 0,
             mask: None,
         };
-        cut_with(this, zero_wait, true, || Some(part1));
+        cut_with(this, zero_wait, true, || Some(Box::new(part1)));
 
         // Part 0 closed with 2 balanced EndEvents; Part 1 immediately replayed
         // both open BeginEvent scopes in stack order.
@@ -3178,7 +3182,7 @@ mod pix_table_tests {
         apply_pix_marker_if(this, marker(EventKind::BeginEvent, "Lighting"), true);
         let (part2, log2) = mock_host_list();
         end_at_write_with(this, scratch_addr, Written::Value(2), 4, true, || {
-            Some(part2)
+            Some(Box::new(part2))
         });
 
         log1.assert_no_failures();
@@ -3320,5 +3324,21 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+}
+
+#[cfg(test)]
+mod boxed_tests {
+    /// What a hand-over moves is a pointer; the state and the host list
+    /// behind it are what made copies worth avoiding.
+    #[test]
+    fn a_hand_over_moves_pointers() {
+        let state = super::spare_state();
+        let at = &raw const *state;
+        let detached: Option<Box<crate::draw::State>> = Some(state);
+        assert!(std::ptr::eq(at, &raw const **detached.as_ref().unwrap()));
+        assert_eq!(size_of::<Option<Box<crate::draw::State>>>(), size_of::<usize>());
+        assert_eq!(size_of::<super::Idle>(), 2 * size_of::<usize>());
+        assert!(size_of::<crate::draw::State>() > 1024);
     }
 }
