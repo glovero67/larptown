@@ -12748,6 +12748,7 @@ impl<'a> Lower<'a> {
         props: (u32, u32),
         bounded: bool,
     ) -> V {
+        let nonuniform = super::shader::nonuniform::for_index(index, nonuniform);
         if sampler || !bounded {
             return self.s.heap_handle(block, index, sampler, nonuniform, props);
         }
