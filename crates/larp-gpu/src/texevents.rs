@@ -750,6 +750,149 @@ struct Entry {
     chain: [u64; crate::writers::DEPTH],
 }
 
+/// `LARP_TEXEV_FILTER=1` (default off): which title slots the registry may
+/// know, asked without its lock ([`forget_shown`]). Most slots made again
+/// or made null never showed a texture of the registry, and each took the
+/// lock to find that out.
+mod shown {
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    /// 32,768 buckets (64 KiB): the filter helps only while most are empty.
+    const BITS: u32 = 15;
+
+    /// How many entries of the registry's `by_handle` and `lingering` have
+    /// their slot in each bucket, and how many [`Claim`]s.
+    ///
+    /// A count is raised before its entry is in a map and lowered after it
+    /// is out, so it is never below the entries there are. That alone does
+    /// not say what a thread inside the registry's lock is about to do, so
+    /// whoever may put a slot in, or changes what is known of one in more
+    /// than one step, claims the slot before it takes the lock. A bucket
+    /// read as 0 without the lock then says that no slot of the bucket is
+    /// in a map, and that no thread that may note one has the lock.
+    static COUNTS: [AtomicU16; 1 << BITS] = [const { AtomicU16::new(0) }; 1 << BITS];
+
+    /// Whether the switch is on (always in tests, which then cover it).
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        cfg!(test)
+            || *ON.get_or_init(|| {
+                let on = std::env::var_os("LARP_TEXEV_FILTER").is_some_and(|v| v == "1");
+                if on {
+                    tracing::info!(
+                        "texture events (LARP_TEXEV_FILTER=1): a slot the registry cannot know is torn down without its lock"
+                    );
+                }
+                on
+            })
+    }
+
+    /// A bucket that reached the top no longer says how many there are: it
+    /// stays, and its slots are looked up under the lock from then on.
+    const fn one_more(count: u16) -> u16 {
+        count.saturating_add(1)
+    }
+
+    /// (From 0, which no removal can find: the count is wrong, and what may
+    /// be in the maps must not be missed, so the bucket stays in use.)
+    const fn one_less(count: u16) -> u16 {
+        match count {
+            0 | u16::MAX => u16::MAX,
+            n => n - 1,
+        }
+    }
+
+    const fn bucket(handle: u64) -> usize {
+        (handle.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - BITS)) as usize
+    }
+
+    /// (Claims come and go without the registry's lock: no plain store.)
+    fn change(handle: u64, next: fn(u16) -> u16) {
+        let _ = COUNTS[bucket(handle)].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| Some(next(n)));
+    }
+
+    /// An entry of the slot at `handle` is about to go into a map (under
+    /// the registry's lock).
+    pub(super) fn coming(handle: u64) {
+        if on() {
+            change(handle, one_more);
+        }
+    }
+
+    /// An entry of the slot at `handle` has left a map (under the
+    /// registry's lock).
+    pub(super) fn gone(handle: u64) {
+        if on() {
+            change(handle, one_less);
+        }
+    }
+
+    /// Whether the slot at `handle` may be in a map, or come to one under
+    /// a lock taken already: never no for one that is or does. Always yes
+    /// with the switch off.
+    ///
+    /// Every change of a count is a read-modify-write, so a 0 read here
+    /// comes after all that led to it: the entries counted before are out
+    /// and the claims before are over, and a claim this does not see is
+    /// made after, its lock not taken yet.
+    pub(super) fn may_have(handle: u64) -> bool {
+        !on() || COUNTS[bucket(handle)].load(Ordering::Acquire) != 0
+    }
+
+    /// Until this is dropped the bucket of its slot does not read 0.
+    pub(super) struct Claim(Option<u64>);
+
+    impl Drop for Claim {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0 {
+                change(handle, one_less);
+            }
+        }
+    }
+
+    /// To be called before the registry's lock is taken, by whoever may
+    /// note the slot at `handle` or changes it in more than one step.
+    pub(super) fn claim(handle: u64) -> Claim {
+        if !on() {
+            return Claim(None);
+        }
+        change(handle, one_more);
+        Claim(Some(handle))
+    }
+
+    #[cfg(test)]
+    pub(super) fn count(handle: u64) -> u16 {
+        COUNTS[bucket(handle)].load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_count_at_either_end_never_says_the_slot_is_absent() {
+        assert_eq!((one_more(0), one_more(1), one_less(2), one_less(1)), (1, 2, 1, 0));
+        // Full: it stays, however many leave after.
+        assert_eq!(one_more(u16::MAX - 1), u16::MAX);
+        assert_eq!((one_more(u16::MAX), one_less(u16::MAX)), (u16::MAX, u16::MAX));
+        // One too many taken out: in use for good, and not 0 after the next.
+        assert_eq!((one_less(0), one_more(one_less(0))), (u16::MAX, u16::MAX));
+    }
+
+    /// A claim keeps its bucket in use for as long as it lives, and the
+    /// bucket is as before once it is dropped.
+    #[test]
+    fn a_claim_keeps_the_bucket_in_use_until_dropped() {
+        // (A slot address no other test of the registry uses.)
+        let handle = 0x7f51_2340_0000_0020;
+        let before = count(handle);
+        let claim = claim(handle);
+        assert!(may_have(handle));
+        assert_eq!(count(handle), before + 1);
+        coming(handle);
+        gone(handle);
+        assert_eq!(count(handle), before + 1);
+        drop(claim);
+        assert_eq!(count(handle), before);
+    }
+}
+
 #[derive(Default)]
 struct Registry {
     entries: BTreeMap<u64, Entry>,
@@ -786,13 +929,24 @@ impl Registry {
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        // Counted before it is there ([`shown`]).
+        shown::coming(handle);
+        if self
+            .by_handle
+            .insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words })
+            .is_some()
+        {
+            shown::gone(handle);
+        }
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
     fn forget_slot(&mut self, handle: u64) {
-        self.lingering.remove(&handle);
+        if self.lingering.remove(&handle).is_some() {
+            shown::gone(handle);
+        }
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
+        shown::gone(handle);
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
             if slots.is_empty() {
@@ -1793,12 +1947,31 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
 pub(crate) fn unshown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    forget_shown(handle);
+}
+
+/// The registry forgets what the title slot at `handle` shows, its lock
+/// taken only if it may know the slot ([`shown`], `LARP_TEXEV_FILTER`).
+///
+/// This may run beside a [`hold`] of the slot (title heaps may overlap,
+/// and each one's host heap has its own lock for the same handle), and is
+/// to do what it would do if it always took the registry's lock. A slot
+/// comes to the registry only in `hold`, which claims it before it takes
+/// that lock: not known here and not claimed, the lock taken now would find
+/// nothing to forget and come before that `hold`'s. Claimed, this takes
+/// the lock and waits its turn. Of the others that change the slot,
+/// [`release`] moves it between the maps with its count kept;
+/// [`slot_freed`] claims it, as it does more than take it out;
+/// [`lingered`] only takes it out.
+fn forget_shown(handle: u64) {
+    if shown::may_have(handle) {
+        with_registry(|r| r.forget_slot(handle));
+    }
 }
 
 /// The title slot at `handle` shows no texture of the registry any more.
 pub(crate) fn not_shown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    forget_shown(handle);
     not_held(handle);
 }
 
@@ -2107,6 +2280,8 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
+    // Before the lock is taken, and until it is let go ([`forget_shown`]).
+    let claim = shown::claim(handle);
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
@@ -2189,6 +2364,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         }
         (texture, Ok((new, class, early, keep, diag)))
     });
+    drop(claim);
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
     let (new, class, early, keep, diag) = match found {
         Ok(found) => found,
@@ -2395,6 +2571,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         over.retain(|(handle, hosted)| {
             if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
                 r.lingering.remove(handle);
+                shown::gone(*handle);
             }
             // One made again since shows what the registry records for it:
             // another texture, or this one again (a slot freed and given to
@@ -2493,6 +2670,9 @@ pub fn unmapped(at: usize, len: usize) {
 pub(crate) fn slot_freed(handle: u64) {
     let began = crate::host::started();
     let frame = crate::frame::current();
+    // The slot leaves the maps before it is noted as freed: a teardown
+    // beside this is to come before both or after both ([`forget_shown`]).
+    let claim = shown::claim(handle);
     let showed = with_registry(|r| {
         r.written.remove(&handle);
         let lingering = r.lingering.get(&handle).map(|(_, hosted)| hosted.clone());
@@ -2519,6 +2699,7 @@ pub(crate) fn slot_freed(handle: u64) {
         }
         showed.is_some()
     });
+    drop(claim);
     if showed {
         add(FREED_SHOWING, 1);
     }
@@ -2794,8 +2975,13 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         let mut unbind = Vec::new();
         for a in addresses {
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
-                if let Some(shown) = r.by_handle.remove(&handle) {
-                    r.lingering.insert(handle, (shown, hosted.clone()));
+                // From one map to the other: the slot's count stays, so
+                // its bucket never reads 0 meanwhile ([`shown`]); two
+                // entries of the slot that become one are one less.
+                if let Some(shown) = r.by_handle.remove(&handle)
+                    && r.lingering.insert(handle, (shown, hosted.clone())).is_some()
+                {
+                    shown::gone(handle);
                 }
                 unbind.push((handle, hosted));
             }
@@ -5117,5 +5303,34 @@ mod texture_threads_tests {
         assert_eq!(parse_threads(Some(" 4 ")), Some(4));
         assert_eq!(parse_threads(Some("1")), Some(1));
         assert_eq!(parse_threads(Some("64")), Some(THREADS_MOST));
+    }
+}
+
+#[cfg(test)]
+mod shown_filter_tests {
+    use super::*;
+
+    /// A slot the registry knows is forgotten through the filter, and its
+    /// bucket is as before afterwards; one it never knew costs no entry.
+    #[test]
+    fn a_known_slot_is_forgotten_and_its_count_goes_back() {
+        // (Slot addresses no other test of the registry uses.)
+        let (handle, other) = (0x7f51_2341_0000_0040u64, 0x7f51_2341_0000_0060u64);
+        let before = shown::count(handle);
+        with_registry(|r| {
+            shown::coming(handle);
+            r.by_handle.insert(handle, Shown { address: 0, key: [0; 14], view: [0; 10] });
+        });
+        assert_eq!(shown::count(handle), before + 1);
+        assert!(shown::may_have(handle));
+        forget_shown(other);
+        assert!(with_registry(|r| r.by_handle.contains_key(&handle)));
+        forget_shown(handle);
+        assert!(!with_registry(|r| r.by_handle.contains_key(&handle)));
+        assert_eq!(shown::count(handle), before);
+        // Forgotten twice: nothing left to count down.
+        unshown(handle);
+        not_shown(handle);
+        assert_eq!(shown::count(handle), before);
     }
 }
