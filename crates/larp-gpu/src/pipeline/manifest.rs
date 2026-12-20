@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 74] = [
+const RUNTIME_ONLY: [&str; 75] = [
     "LARP_PRELOAD",
     "LARP_TWIN_FAST",
     "LARP_FOLD_LISTS",
@@ -134,6 +134,8 @@ const RUNTIME_ONLY: [&str; 74] = [
     "LARP_MIP0_ONCE",
     // Locking of the texture registry (`crate::texevents`); CPU work only.
     "LARP_TEXEV_FILTER",
+    // Reuse of streamed-memory slots (`crate::pager`); no pipeline follows from it.
+    "LARP_PAGER_SLOT_GUARD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
