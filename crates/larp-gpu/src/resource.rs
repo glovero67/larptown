@@ -2657,6 +2657,12 @@ impl Drop for Resource {
                 }
             }
         }
+        // With `LARP_RETIRE_RELEASED=1`, the staged views of the resource end
+        // before its host copy is taken: they hold clones of it that must
+        // drop first. (The call below finds nothing left then.)
+        if crate::descriptor::stage::retire_released_enabled() {
+            crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        }
         let made = self
             .host
             .made
