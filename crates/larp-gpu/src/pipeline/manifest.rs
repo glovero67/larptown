@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 70] = [
+const RUNTIME_ONLY: [&str; 71] = [
     "LARP_PRELOAD",
     "LARP_TWIN_FAST",
     "LARP_FOLD_LISTS",
@@ -127,6 +127,8 @@ const RUNTIME_ONLY: [&str; 70] = [
     // The title's render-phase tasks, timed and taken longest first (`apps/larp` `phases.rs`); CPU scheduling only.
     "LARP_PHASE_TIMES",
     "LARP_PHASE_ORDER",
+    // Which thread prepares and sends the title's submissions (`crate::submitahead`); no pipeline follows from it.
+    "LARP_SUBMIT_AHEAD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
