@@ -1267,6 +1267,64 @@ fn relocated(
 /// The bytes detiled are counted in `count`. With `hashes`, each piece
 /// detiled is hashed ([`Detiled::hashes`]).
 #[allow(clippy::too_many_arguments)]
+/// `LARP_MIP0_ONCE=1` (default off): level 0 of a texture the title's CPU
+/// reads is detiled once a slice ([`cpu_mip0`]), not once for the upload and
+/// once for the plain image.
+fn mip0_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_MIP0_ONCE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("mips (LARP_MIP0_ONCE=1): level 0 of a texture the CPU reads is detiled once a slice");
+        }
+        on
+    })
+}
+
+/// Level 0 of `part`'s slice of `layout`, detiled from `tiled` into a plain
+/// image of tight rows (what the title's CPU reads), and its rows copied to
+/// the part's footprint in `upload`. None, with `upload` untouched, where
+/// the image's rows are not the footprint's: a volume, more samples than
+/// one, other row counts or bytes, an upload too short. The regular
+/// detiling does those.
+fn cpu_mip0(
+    layout: &larp_formats::texture::Layout,
+    tiled: &[u8],
+    part: &crate::texture::Part,
+    row_bytes: u64,
+    upload: &mut [std::mem::MaybeUninit<u8>],
+) -> Option<Vec<u8>> {
+    let m = layout.mips.first()?;
+    let f = part.footprint.Footprint;
+    let pitch = f.RowPitch as usize;
+    let row = m.width as usize * layout.desc.element_bytes as usize;
+    if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d
+        || layout.desc.samples != 1
+        || f.Depth != 1
+        || part.rows != m.height
+        || part.rows == 0
+        || row_bytes != row as u64
+        || pitch < row
+    {
+        return None;
+    }
+    // A footprint need not hold the padding behind its last row.
+    let rows = m.height as usize;
+    let span = (rows - 1).checked_mul(pitch)?.checked_add(row)?;
+    let dst = upload.get_mut(..span)?;
+    let len = row.checked_mul(rows)?;
+    let mut image = vec![0; len];
+    layout.detile(tiled, 0, part.slice, &mut image, row, len).ok()?;
+    if pitch == row {
+        dst.write_copy_of_slice(&image);
+    } else {
+        for (out, src) in dst.chunks_mut(pitch).zip(image.chunks_exact(row)) {
+            out[..row].write_copy_of_slice(src);
+        }
+    }
+    Some(image)
+}
+
 fn detile(
     shape: &Shape,
     hosted: &Arc<Hosted>,
@@ -1334,7 +1392,7 @@ fn detile(
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
         total += n;
-        parts.push((level, slice, sub, f, rows, row_bytes));
+        parts.push((level, slice, sub, f, rows, row_bytes, n));
     }
     if parts.is_empty() {
         return d;
@@ -1357,17 +1415,36 @@ fn detile(
             relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
             (&relocated_layout, 0)
         };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
+        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        // `LARP_MIP0_ONCE=1`: level 0 of a texture the title's CPU reads
+        // is detiled once, into the plain image, and its rows copied to the
+        // upload memory ([`cpu_mip0`]).
+        let mut cpu_image = None;
+        let mut detile_parts = Vec::with_capacity(these.len());
+        for &&(level, _, _, footprint, rows, row_bytes, n) in &these {
+            let part = crate::texture::Part { mip: level - shift, slice: in_layout, footprint, rows };
+            if cpu && level == 0 && shift == 0 && mip0_once() {
+                // SAFETY: the upload memory holds `n` bytes at this part's
+                // offset, and no other part lies in them.
+                let upload = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        data.add(footprint.Offset as usize).cast::<std::mem::MaybeUninit<u8>>(),
+                        n as usize,
+                    )
+                };
+                cpu_image = cpu_mip0(r, bytes, &part, row_bytes, upload);
+                if cpu_image.is_some() {
+                    continue;
+                }
+            }
+            detile_parts.push(part);
+        }
+        if !detile_parts.is_empty() && !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes) in &these {
+        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -1379,8 +1456,12 @@ fn detile(
             f.Offset += at;
             copies.push((sub, f));
         }
-        // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        // The title's CPU reads level 0: a plain image of it, tight rows
+        // (the one made above only now, with the slice's other levels
+        // detiled).
+        if let Some(image) = cpu_image {
+            d.cpu.push((slice, image));
+        } else if cpu && these.iter().any(|p| p.0 == 0) {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
@@ -2941,5 +3022,88 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod cpu_mip0_tests {
+    use super::*;
+    use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    use std::mem::MaybeUninit;
+
+    fn layout(block: u32, element_bytes: u32, dimension: Dimension) -> Layout {
+        Layout::new(&Desc {
+            dimension,
+            width: 67,
+            height: 19,
+            depth: 3,
+            mips: 2,
+            element_bytes,
+            block,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap()
+    }
+
+    fn part(slice: u32, rows: u32, pitch: u32) -> crate::texture::Part {
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        footprint.Footprint.RowPitch = pitch;
+        footprint.Footprint.Depth = 1;
+        crate::texture::Part { mip: 0, slice, footprint, rows }
+    }
+
+    /// The image and the upload's rows are the tiled level's, with tight
+    /// and padded pitches, in the whole layout and a relocated slice.
+    #[test]
+    fn the_image_and_the_upload_rows_are_the_levels() {
+        for (block, element_bytes) in [(1, 4), (4, 8), (4, 16)] {
+            let layout = layout(block, element_bytes, Dimension::Tex2d);
+            let m = layout.mips[0];
+            let row = (m.width * element_bytes) as usize;
+            let len = row * m.height as usize;
+            let image: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut tiled = vec![0; layout.size as usize];
+            layout.tile(&mut tiled, 0, 2, &image, row, len).unwrap();
+            let (start, end) = place(&layout, 0, 2);
+            let moved = relocated(&layout, 2, start, end - start, &[(0, 2)], 0);
+            let bytes = &tiled[start as usize..end as usize];
+            for (r, src, slice) in [(&layout, tiled.as_slice(), 2), (&moved, bytes, 0)] {
+                for pitch in [row, row.next_multiple_of(256)] {
+                    let span = pitch * (m.height as usize - 1) + row;
+                    let mut upload = vec![MaybeUninit::new(0xcd); span + 1];
+                    let p = part(slice, m.height, pitch as u32);
+                    let cpu = cpu_mip0(r, src, &p, row as u64, &mut upload[..span]).unwrap();
+                    assert_eq!(cpu, image);
+                    for (i, byte) in upload.into_iter().enumerate() {
+                        let expected =
+                            if i < span && i % pitch < row { image[i / pitch * row + i % pitch] } else { 0xcd };
+                        // SAFETY: every byte was written before the call.
+                        assert_eq!(unsafe { byte.assume_init() }, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    /// What it does not do leaves the upload as it was, for the regular
+    /// detiling.
+    #[test]
+    fn what_it_refuses_leaves_the_upload_untouched() {
+        let r = layout(1, 4, Dimension::Tex2d);
+        let volume = layout(1, 4, Dimension::Tex3d);
+        let tiled = vec![0; r.size.max(volume.size) as usize];
+        let mut upload = vec![MaybeUninit::new(0xcd); 512 * 19];
+        let mut p = part(0, 19, 512);
+        assert!(cpu_mip0(&r, &[], &p, 268, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &p, 267, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &p, 268, &mut upload[..512 * 18 + 267]).is_none());
+        assert!(cpu_mip0(&volume, &tiled, &p, 268, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &part(0, 19, 267), 268, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &part(0, 18, 512), 268, &mut upload).is_none());
+        p.footprint.Footprint.Depth = 2;
+        assert!(cpu_mip0(&r, &tiled, &p, 268, &mut upload).is_none());
+        // SAFETY: every byte was written before the calls.
+        assert!(upload.iter().all(|b| unsafe { b.assume_init() } == 0xcd));
     }
 }
