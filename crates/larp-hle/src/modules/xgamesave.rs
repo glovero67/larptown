@@ -25,7 +25,7 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -62,6 +62,7 @@ pub const UPDATE_TOO_BIG: HRESULT = 0x8083_0005_u32 as i32;
 pub const QUOTA_EXCEEDED: HRESULT = 0x8083_0006_u32 as i32;
 pub const BUFFER_TOO_SMALL: HRESULT = 0x8083_0007_u32 as i32;
 pub const BLOB_NOT_FOUND: HRESULT = 0x8083_0008_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
 /// Per user and title, as documented.
 const QUOTA: u64 = 256 << 20;
@@ -74,11 +75,134 @@ const BLOB_COUNT: &str = "blobs";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
 
-/// Every save operation, so none sees another's half-made version.
-static SAVES: Mutex<()> = Mutex::new(());
+// Every save operation takes a ticket in submission order, so none sees
+// another's half-made version, and a read or delete runs after every write
+// submitted before it (including those still queued for the worker).
+struct Saves {
+    next: u64,
+    serving: u64,
+    worker: bool,
+    pending: std::collections::VecDeque<Submission>,
+}
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+struct Submission {
+    ticket: u64,
+    update: Update,
+    is_cancelled: Box<dyn FnOnce() -> bool + Send>,
+    complete: Box<dyn FnOnce(HRESULT) + Send>,
+}
+
+static SAVES: Mutex<Saves> = Mutex::new(Saves {
+    next: 0,
+    serving: 0,
+    worker: false,
+    pending: std::collections::VecDeque::new(),
+});
+static READY: Condvar = Condvar::new();
+
+fn saves() -> std::sync::MutexGuard<'static, Saves> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Saves {
+    fn reserve(&mut self) -> u64 {
+        let ticket = self.next;
+        self.next += 1;
+        ticket
+    }
+}
+
+/// The disk turn; dropping it hands the disk to the next ticket.
+struct Turn;
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        saves().serving += 1;
+        READY.notify_all();
+    }
+}
+
+fn saves_lock() -> Turn {
+    let mut state = saves();
+    let ticket = state.reserve();
+    while state.serving != ticket {
+        state = READY.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    Turn
+}
+
+/// Waits until every ticket reserved so far is served (including the write
+/// the worker already took). Never blocks on the queue lock past `timeout`.
+fn drain(timeout: std::time::Duration) -> bool {
+    use std::sync::TryLockError;
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let mut target = None;
+    loop {
+        let state = match SAVES.try_lock() {
+            Ok(state) => Some(state),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let Some(state) = state
+            && state.serving >= *target.get_or_insert(state.next)
+        {
+            return true;
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+}
+
+/// Before the process ends: finish the saves already submitted.
+pub(super) fn drain_on_exit() {
+    if !drain(std::time::Duration::from_secs(5)) {
+        tracing::warn!("game save drain timed out after 5s; pending saves may be lost");
+    }
+}
+
+struct WorkerGuard;
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        saves().worker = false;
+        READY.notify_all();
+    }
+}
+
+fn save_worker() {
+    let _worker = WorkerGuard;
+    loop {
+        let mut state = saves();
+        while !state.pending.front().is_some_and(|job| job.ticket == state.serving) {
+            state = READY.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        let job = state.pending.pop_front().unwrap();
+        drop(state);
+        let turn = Turn;
+        let Submission { update, is_cancelled, complete, .. } = job;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if is_cancelled() {
+                None
+            } else {
+                Some(update.submit(&turn))
+            }
+        }));
+        let hr = match result {
+            Ok(Some(hr)) => hr,
+            Ok(None) => continue,
+            Err(_) => E_FAIL,
+        };
+        // Release the turn before the completion; a callback that takes
+        // saves_lock() again must not deadlock with it.
+        drop(turn);
+        // A bad completion must not stop later jobs.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| complete(hr)));
+    }
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -401,6 +525,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -486,8 +611,7 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 
 impl Update {
     /// Applies the update as one new version of the container.
-    fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
+    fn submit(&self, _turn: &Turn) -> HRESULT {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -566,7 +690,7 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
     let update = Update { dir: dir.clone(), name: "test".into(), display: None,
         changes: vec![("checkpoint".into(), Some(b"next".to_vec()))] };
-    assert_eq!(update.submit(), S_OK);
+    assert_eq!(update.submit(&saves_lock()), S_OK);
     assert!(dir.join("v5/manifest").is_file());
     assert_eq!(read(&c, None).unwrap()[0].1, b"next");
     assert!(dir.join("v09").is_dir());
@@ -744,6 +868,129 @@ fn crash_after_migration_commit_does_not_duplicate_container() {
     let used = used_bytes(&root);
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(used, 4);
+}
+
+#[cfg(test)]
+fn test_root(what: &str) -> PathBuf {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-{what}-{}-{unique}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    root
+}
+
+#[cfg(test)]
+#[test]
+fn queued_submits_own_their_data_and_precede_reads_and_deletes() {
+    use xasync::{E_PENDING, XAsyncGetStatus};
+
+    let root = test_root("fifo");
+    let c = Container { dir: container_dir(&root, "slot"), name: "slot".into() };
+    let update = Update {
+        dir: c.dir.clone(), name: c.name.clone(), display: None,
+        changes: vec![("a".into(), Some(vec![1])), ("b".into(), Some(vec![1]))],
+    };
+    let block = || Box::new(AsyncBlock {
+        queue: std::ptr::null(), context: std::ptr::null_mut(), callback: None, internal: [0; 4],
+    });
+    let (mut a, mut b) = (block(), block());
+    let (first, second) = (&raw mut *a, &raw mut *b);
+    // Hold the disk turn, not the queue mutex: no submit can reach the filesystem yet.
+    let busy = saves_lock();
+    assert_eq!(submit_queued(update.clone(), first), S_OK);
+    let mut next = update.clone();
+    next.changes = vec![("b".into(), Some(vec![2]))];
+    assert_eq!(submit_queued(next, second), S_OK);
+    assert_eq!(XAsyncGetStatus(first, false), E_PENDING);
+    assert_eq!(XAsyncGetStatus(second, false), E_PENDING);
+    assert!(!c.dir.exists());
+    assert!(!drain(std::time::Duration::from_millis(10)));
+    drop(busy);
+
+    // The read was submitted after both writes, so it sees both.
+    let result = read(&c, None);
+    assert_eq!(XAsyncGetStatus(first, true), S_OK);
+    assert_eq!(XAsyncGetStatus(second, true), S_OK);
+    assert_eq!(result.unwrap(), vec![("a".into(), vec![1]), ("b".into(), vec![2])]);
+
+    // A delete submitted after a queued write removes what that write made.
+    let busy = saves_lock();
+    assert_eq!(submit_queued(update, first), S_OK);
+    drop(busy);
+    let deleted = delete(&root, &c.name);
+    assert_eq!(XAsyncGetStatus(first, true), S_OK);
+    assert_eq!(deleted, S_OK);
+    assert_eq!(read(&c, None), Err(BLOB_NOT_FOUND));
+    assert!(drain(std::time::Duration::from_secs(5)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn cancelling_a_queued_submit_skips_the_write_and_releases_its_turn() {
+    let root = test_root("cancel");
+    let update = Update {
+        dir: container_dir(&root, "slot"), name: "slot".into(), display: None,
+        changes: vec![("checkpoint".into(), Some(vec![1]))],
+    };
+    let mut block = AsyncBlock {
+        queue: std::ptr::null(), context: std::ptr::null_mut(), callback: None, internal: [0; 4],
+    };
+    let ptr = &raw mut block;
+    let busy = saves_lock();
+    assert_eq!(submit_queued(update.clone(), ptr), S_OK);
+    xasync::XAsyncCancel(ptr);
+    drop(busy);
+    let _next = saves_lock();
+    assert_eq!(xasync::XAsyncGetStatus(ptr, false), xasync::E_ABORT);
+    assert!(!update.dir.exists());
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn a_panicking_job_completes_and_does_not_stop_the_worker() {
+    let root = test_root("panic");
+    let update = Update {
+        dir: container_dir(&root, "slot"), name: "slot".into(), display: None,
+        changes: vec![("checkpoint".into(), Some(vec![7]))],
+    };
+    let (send, receive) = std::sync::mpsc::channel();
+    let (first, last) = (send.clone(), send);
+    let busy = saves_lock();
+    let mut state = saves();
+    if !state.worker {
+        std::thread::Builder::new().name("game-save".into()).spawn(save_worker).unwrap();
+        state.worker = true;
+    }
+    let ticket = state.reserve();
+    state.pending.push_back(Submission {
+        ticket,
+        update: update.clone(),
+        is_cancelled: Box::new(|| panic!("test cancellation panic")),
+        complete: Box::new(move |hr| first.send(hr).unwrap()),
+    });
+    let ticket = state.reserve();
+    state.pending.push_back(Submission {
+        ticket,
+        update: update.clone(),
+        is_cancelled: Box::new(|| false),
+        complete: Box::new(move |hr| last.send(hr).unwrap()),
+    });
+    drop(state);
+    drop(busy);
+    let timeout = std::time::Duration::from_secs(10);
+    assert_eq!(receive.recv_timeout(timeout), Ok(E_FAIL));
+    assert_eq!(receive.recv_timeout(timeout), Ok(S_OK));
+    let c = Container { dir: update.dir.clone(), name: update.name.clone() };
+    assert_eq!(read(&c, None).unwrap(), vec![("checkpoint".into(), vec![7])]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn drain_times_out_even_with_the_queue_locked() {
+    let _locked = saves();
+    assert!(!drain(std::time::Duration::from_millis(10)));
 }
 
 /// Deletes a container: renamed away (one step), then removed.
@@ -1156,9 +1403,61 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
+/// `LARP_SAVE_WORKER=1`: submitted saves are written by a worker thread, in
+/// submission order, instead of on the calling thread. Off unless set.
+fn save_worker_on() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_SAVE_WORKER");
+        if on {
+            larp_loader::set_before_detach(drain_on_exit);
+        }
+        on
+    })
+}
+
+fn spawn_failed(state: std::sync::MutexGuard<'_, Saves>, block: *mut AsyncBlock) -> HRESULT {
+    drop(state);
+    xasync::finished(block, (&raw const SUBMIT).cast(), NO_ACCESS)
+}
+
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let identity = (&raw const SUBMIT).cast();
+    if !save_worker_on() {
+        let hr = get(update).map_or(E_INVALIDARG, |u| u.submit(&saves_lock()));
+        return xasync::finished(block, identity, hr);
+    }
+    let Some(update) = get(update) else {
+        return xasync::finished(block, identity, E_INVALIDARG);
+    };
+    submit_queued(update.clone(), block)
+}
+
+/// Queues the update for the worker, which starts when the first one comes.
+fn submit_queued(update: Update, block: *mut AsyncBlock) -> HRESULT {
+    let identity = (&raw const SUBMIT).cast();
+    let mut state = saves();
+    if !state.worker {
+        // Fail before registering the block or reserving a ticket; later calls can retry.
+        if std::thread::Builder::new().name("game-save".into()).spawn(save_worker).is_err() {
+            return spawn_failed(state, block);
+        }
+        state.worker = true;
+    }
+    let (is_cancelled, complete) = match xasync::begin_deferred(block, identity) {
+        Ok(pair) => pair,
+        Err(hr) => return hr,
+    };
+    let ticket = state.reserve();
+    state.pending.push_back(Submission {
+        ticket,
+        update,
+        is_cancelled: Box::new(is_cancelled),
+        complete: Box::new(complete),
+    });
+    drop(state);
+    READY.notify_all();
+    S_OK
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1245,7 +1544,7 @@ mod crash_tests {
                 .map(|(n, d)| (n.to_string(), d.map(|d| d.as_bytes().to_vec())))
                 .collect(),
         }
-        .submit()
+        .submit(&saves_lock())
     }
 
     /// The container `Slot`: display name and blobs.
