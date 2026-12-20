@@ -63,6 +63,8 @@ unsafe extern "C" {
     ) -> HRESULT;
     #[cfg(test)]
     fn larp_d3d12ma_info_key_equal(a: *const D3D12_RESOURCE_DESC, b: *const D3D12_RESOURCE_DESC) -> i32;
+    #[cfg(test)]
+    fn larp_d3d12ma_search_same(seed: u32, steps: u32, strategy: u32, failed: *mut u64) -> i32;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -87,6 +89,7 @@ unsafe extern "C" {
 
 /// `larp_d3d12ma_create`'s flags (`d3d12ma/shim.cpp`).
 const INFO_CACHE: u32 = 1;
+const NARROW_SEARCH: u32 = 2;
 
 /// `LARP_TEXTURE_ALLOC_INFO_CACHE=1` (default off): what the device answers
 /// for a description (`GetResourceAllocationInfo`) is asked once and kept,
@@ -105,8 +108,26 @@ fn info_cache() -> bool {
     })
 }
 
+/// `LARP_TEXHEAP_FAST_SEARCH=1` (default off): the allocator's last search
+/// of a heap for a piece looks only in the free lists a piece of that size
+/// can be in, not at every free block of the heap (`d3d12ma/`, larp's
+/// patch). The piece found is the same.
+fn narrow_search() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_TEXHEAP_FAST_SEARCH");
+        if on {
+            tracing::info!(
+                "placed textures (LARP_TEXHEAP_FAST_SEARCH=1): a heap with no room is searched only where a \
+                 piece of the size could be"
+            );
+        }
+        on
+    })
+}
+
 fn allocator_flags() -> u32 {
-    u32::from(info_cache()) * INFO_CACHE
+    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -446,6 +467,25 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 #[cfg(test)]
 mod tests {
     use super::{BLOCK, parse_block};
+
+    /// The narrow search (`LARP_TEXHEAP_FAST_SEARCH`) finds the piece the
+    /// released search finds, or none where that finds none: the same takes
+    /// and gives in two blocks, one searched each way, with each strategy
+    /// the pools use (the default, and least memory for `LARP_HEAP_TRIM`).
+    #[cfg(windows)]
+    #[test]
+    fn the_narrow_search_finds_what_the_whole_search_finds() {
+        // The allocator's `ALLOCATION_FLAG_STRATEGY_MIN_MEMORY` and `_MIN_TIME`.
+        for strategy in [0u32, 0x1_0000, 0x2_0000] {
+            for seed in 1..=8u32 {
+                let mut failed = 0u64;
+                // SAFETY: blocks of the allocator's own, no device; the out pointer is ours.
+                let differed = unsafe { super::larp_d3d12ma_search_same(seed, 20_000, strategy, &mut failed) };
+                assert_eq!(differed, 0, "strategy {strategy:#x}, seed {seed}");
+                assert!(failed > 0, "strategy {strategy:#x}, seed {seed}: no take ran out of room");
+            }
+        }
+    }
 
     /// The cache's key holds every field of a description: two that differ
     /// in any one are two keys.

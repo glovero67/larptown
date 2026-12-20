@@ -38,8 +38,15 @@
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
 
+namespace D3D12MA {
+// D3D12MemAlloc.cpp (larp's patch): the allocator's worst-case search of a heap narrowed to the lists
+// that can hold the allocation. One for the process: there is one allocator.
+extern std::atomic<bool> g_LarpTlsfNarrowSearch;
+}
+
 // `larp_d3d12ma_create`'s flags.
 static const UINT32 LARP_D3D12MA_INFO_CACHE = 1;
+static const UINT32 LARP_D3D12MA_NARROW_SEARCH = 2;
 
 // A description as a key: every field, no padding.
 struct InfoKey {
@@ -93,7 +100,8 @@ static D3D12_HEAP_FLAGS holds(int target) {
     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
 }
 
-// The allocator and its pools of heaps of `block` bytes; `flags` as `LARP_D3D12MA_INFO_CACHE`.
+// The allocator and its pools of heaps of `block` bytes; `flags` of `LARP_D3D12MA_INFO_CACHE` and
+// `LARP_D3D12MA_NARROW_SEARCH`.
 extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, UINT32 flags,
                                           Heaps** heaps) {
     *heaps = nullptr;
@@ -105,6 +113,7 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     Heaps* made = new Heaps();
     made->block = block;
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
+    D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
         D3D12MA::POOL_DESC pool = {};
@@ -341,4 +350,69 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
     }
+}
+
+// For the layer's tests: the same takes and gives of pieces (`steps` of them, from `seed`, with the
+// allocator's `strategy` flags) in two blocks of the allocator's, one searched as released and one
+// with the narrow search, and how many takes differed between them (where the piece is, or whether
+// there is one); -1 if a block cannot be made. `failed` is how many takes found no room. Sets the
+// process's narrow search: not for a process with textures placed.
+extern "C" int larp_d3d12ma_search_same(UINT32 seed, UINT32 steps, UINT32 strategy, UINT64* failed) {
+    *failed = 0;
+    D3D12MA::VIRTUAL_BLOCK_DESC desc = {};
+    desc.Size = 4 << 20;
+    D3D12MA::VirtualBlock* blocks[2] = {nullptr, nullptr};
+    if (FAILED(D3D12MA::CreateVirtualBlock(&desc, &blocks[0])) || FAILED(D3D12MA::CreateVirtualBlock(&desc, &blocks[1]))) {
+        if (blocks[0]) blocks[0]->Release();
+        return -1;
+    }
+    static const UINT32 KEPT = 512;
+    D3D12MA::VirtualAllocation held[2][KEPT] = {};
+    bool has[KEPT] = {};
+    UINT64 state = seed * 2654435761ull + 1;
+    auto next = [&state]() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return state;
+    };
+    int differed = 0;
+    for (UINT32 i = 0; i < steps; ++i) {
+        const UINT32 slot = (UINT32)(next() % KEPT);
+        if (has[slot]) {
+            for (int b = 0; b < 2; ++b) {
+                D3D12MA::g_LarpTlsfNarrowSearch.store(b == 1, std::memory_order_relaxed);
+                blocks[b]->FreeAllocation(held[b][slot]);
+            }
+            has[slot] = false;
+            continue;
+        }
+        static const UINT64 ALIGNMENTS[4] = {1, 256, 4096, 65536};
+        D3D12MA::VIRTUAL_ALLOCATION_DESC want = {};
+        // Mostly small pieces, now and then one of a size few free blocks have.
+        want.Size = 1 + next() % ((next() & 7) == 0 ? (1 << 20) : (48 << 10));
+        want.Alignment = ALIGNMENTS[next() & 3];
+        want.Flags = (D3D12MA::VIRTUAL_ALLOCATION_FLAGS)strategy;
+        UINT64 at[2] = {0, 0};
+        HRESULT hr[2];
+        for (int b = 0; b < 2; ++b) {
+            D3D12MA::g_LarpTlsfNarrowSearch.store(b == 1, std::memory_order_relaxed);
+            hr[b] = blocks[b]->Allocate(&want, &held[b][slot], &at[b]);
+        }
+        if (SUCCEEDED(hr[0]) != SUCCEEDED(hr[1]) || (SUCCEEDED(hr[0]) && at[0] != at[1])) ++differed;
+        if (FAILED(hr[0])) ++*failed;
+        if (SUCCEEDED(hr[0]) && SUCCEEDED(hr[1])) {
+            has[slot] = true;
+        } else {
+            // Kept in step: a piece only one of them has is given back.
+            for (int b = 0; b < 2; ++b)
+                if (SUCCEEDED(hr[b])) blocks[b]->FreeAllocation(held[b][slot]);
+        }
+    }
+    D3D12MA::g_LarpTlsfNarrowSearch.store(false, std::memory_order_relaxed);
+    for (int b = 0; b < 2; ++b) {
+        blocks[b]->Clear();
+        blocks[b]->Release();
+    }
+    return differed;
 }
