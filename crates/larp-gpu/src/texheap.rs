@@ -48,7 +48,21 @@ use windows::Win32::Foundation::S_OK;
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        flags: u32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
+    fn larp_d3d12ma_info_bytes(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        bytes: *mut u64,
+    ) -> HRESULT;
+    #[cfg(test)]
+    fn larp_d3d12ma_info_key_equal(a: *const D3D12_RESOURCE_DESC, b: *const D3D12_RESOURCE_DESC) -> i32;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -69,6 +83,30 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn larp_d3d12ma_best_fit(heaps: *mut c_void, on: i32);
     fn larp_d3d12ma_drop_empty(heaps: *mut c_void);
+}
+
+/// `larp_d3d12ma_create`'s flags (`d3d12ma/shim.cpp`).
+const INFO_CACHE: u32 = 1;
+
+/// `LARP_TEXTURE_ALLOC_INFO_CACHE=1` (default off): what the device answers
+/// for a description (`GetResourceAllocationInfo`) is asked once and kept,
+/// for a texture's placing and for its bytes ([`allocation_bytes`]).
+fn info_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_TEXTURE_ALLOC_INFO_CACHE");
+        if on {
+            tracing::info!(
+                "placed textures (LARP_TEXTURE_ALLOC_INFO_CACHE=1): the size the device answers for a \
+                 description is asked once and kept"
+            );
+        }
+        on
+    })
+}
+
+fn allocator_flags() -> u32 {
+    u32::from(info_cache()) * INFO_CACHE
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -143,7 +181,14 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), &mut allocator).ok()?;
+                    larp_d3d12ma_create(
+                        host.device.as_raw(),
+                        adapter.as_raw(),
+                        block(),
+                        allocator_flags(),
+                        &mut allocator,
+                    )
+                    .ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -251,6 +296,21 @@ pub(crate) fn texture(
     // one alone against.
     crate::texreuse::fresh(&texture);
     Some(texture)
+}
+
+/// The bytes a texture of `desc` takes, from the answers kept
+/// (`LARP_TEXTURE_ALLOC_INFO_CACHE`): `None` without them, and the caller
+/// asks the device.
+pub(crate) fn allocation_bytes(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC) -> Option<u64> {
+    if !info_cache() {
+        return None;
+    }
+    let allocator = allocator(host)?;
+    let mut bytes = 0u64;
+    // SAFETY: the allocator and the device are live; `desc` is a whole
+    // description; the out pointer is ours.
+    let asked = unsafe { larp_d3d12ma_info_bytes(allocator.0, host.device.as_raw(), desc, &mut bytes) };
+    (asked == S_OK).then_some(bytes)
 }
 
 /// Called by the allocator (`d3d12ma/`, larp's patch) for each heap one of
@@ -386,6 +446,50 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 #[cfg(test)]
 mod tests {
     use super::{BLOCK, parse_block};
+
+    /// The cache's key holds every field of a description: two that differ
+    /// in any one are two keys.
+    #[cfg(windows)]
+    #[test]
+    fn every_field_of_a_description_is_in_its_key() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 512,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 10,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let equal = |a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC| {
+            // SAFETY: two whole descriptions.
+            unsafe { super::larp_d3d12ma_info_key_equal(a, b) == 1 }
+        };
+        assert!(equal(&base, &base.clone()));
+        let changes: [fn(&mut D3D12_RESOURCE_DESC); 11] = [
+            |d| d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            |d| d.Alignment = 4096,
+            |d| d.Width = 1024,
+            |d| d.Height = 512,
+            |d| d.DepthOrArraySize = 6,
+            |d| d.MipLevels = 9,
+            |d| d.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            |d| d.SampleDesc.Count = 4,
+            |d| d.SampleDesc.Quality = 1,
+            |d| d.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            |d| d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut other = base;
+            change(&mut other);
+            assert!(!equal(&base, &other), "field {i}");
+        }
+    }
 
     #[test]
     fn the_block_is_the_default_unless_a_number_and_stays_in_bounds() {

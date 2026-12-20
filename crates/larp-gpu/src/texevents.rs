@@ -597,7 +597,9 @@ impl Hosted {
                 // SAFETY: plain queries on a live resource and device.
                 let (made, bytes) = unsafe {
                     let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+                    let bytes = crate::texheap::allocation_bytes(host, &made)
+                        .unwrap_or_else(|| host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes);
+                    (made, bytes)
                 };
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
