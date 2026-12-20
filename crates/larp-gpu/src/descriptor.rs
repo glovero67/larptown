@@ -1260,15 +1260,57 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+// With `LARP_DESCRIPTOR_PARK` set, all 4096 stripes are used, indexed by a
+// mix of the slot's page too (a 64-slot stride made unrelated descriptors
+// 2 KiB apart share a writer); without it only the first 64, by slot, as
+// before. (The rest stay untouched zero pages.)
+const STRIPES: usize = 4096;
+const STRIPES_NARROW: usize = 64;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
-/// A stripe's word: the writes under way below this, the writes done in
-/// units of it.
-const STRIPE_DONE: u64 = 1 << 16;
+// Low 16 bits count writers. Bit 16 asks the last writer to wake all
+// parked readers (only ever set with the switch on). Higher bits advance on
+// each completed write.
+const STRIPE_PARKED: u64 = 1 << 16;
+const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
+/// A stripe's word: the writes under way below [`STRIPE_PARKED`], the writes
+/// done in units of this.
+const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
+
+/// Whether contending readers park instead of sleeping, and the stripes are
+/// 4096 (`LARP_DESCRIPTOR_PARK=1`; default off: spin, then sleep 1 ms,
+/// over 64 stripes).
+fn descriptor_park_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| descriptor_park_setting(std::env::var("LARP_DESCRIPTOR_PARK").ok().as_deref()))
+}
+
+/// The `LARP_DESCRIPTOR_PARK` setting for a raw env value: only `1` (after
+/// trimming) turns it on.
+fn descriptor_park_setting(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1"))
+}
+
+/// [`descriptor_park_enabled`], or a test's own setting for this thread.
+fn park_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = read_tests::PARK.get() {
+        return on;
+    }
+    descriptor_park_enabled()
+}
+
+/// The index of the stripe of 32-byte slot number `slot`.
+fn stripe_index(slot: usize, wide: bool) -> usize {
+    if wide {
+        (slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES
+    } else {
+        slot % STRIPES_NARROW
+    }
+}
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    &STRIPE[stripe_index((handle >> 5) as usize, descriptor_park_enabled())].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1277,7 +1319,31 @@ pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
 impl Drop for Writing {
     fn drop(&mut self) {
         // The record's words are stored before the write counts done.
-        self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+        use std::sync::atomic::Ordering;
+        let old = self.0.fetch_add(STRIPE_DONE - 1, Ordering::Release);
+        if old & (STRIPE_PARKED | STRIPE_WRITERS) == (STRIPE_PARKED | 1) {
+            self.0.fetch_and(!STRIPE_PARKED, Ordering::Release);
+            crate::fence::wake_address(self.0.as_ptr().cast());
+        }
+    }
+}
+
+/// Parks until the stripe's word changes from `observed` (at most 1 ms), as
+/// the sleep it replaces. Registers only against the exact state observed:
+/// a change before parking makes the address comparison fail, and the
+/// reader's loop validates the record again.
+#[cold]
+fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
+    use std::sync::atomic::Ordering;
+    let expected = observed | STRIPE_PARKED;
+    if expected != observed
+        && stripe.compare_exchange(observed, expected, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    // SAFETY: aligned live u64 values for the duration of the wait.
+    unsafe {
+        crate::fence::wait_on_address(stripe.as_ptr().cast(), std::ptr::from_ref(&expected).cast(), 8, 1);
     }
 }
 
@@ -1318,7 +1384,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     let mut again = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
-        if before.is_multiple_of(STRIPE_DONE) {
+        if before & STRIPE_WRITERS == 0 {
             let words = read_words::<N>(handle);
             // The words are read before the stripe is read again.
             fence(Ordering::Acquire);
@@ -1339,6 +1405,12 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         if spins_left > 0 {
             spins_left -= 1;
             spin_loop();
+        } else if park_enabled() {
+            // (Only for a write under way: another write finishing between
+            // the loads leaves nothing to wake the reader.)
+            if before & STRIPE_WRITERS != 0 {
+                wait_for_writer(stripe, before);
+            }
         } else {
             sleep(std::time::Duration::from_millis(1));
         }
