@@ -20,11 +20,11 @@ foreach ($k in Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36
 }
 $small = $cardGb -gt 0 -and $cardGb -lt 15
 
-$f = New-Object Windows.Forms.Form -Property @{ Text = 'larptown'; ClientSize = '440,590'; StartPosition = 'CenterScreen'; FormBorderStyle = 'FixedSingle'; MaximizeBox = $false; BackColor = $Bg; ForeColor = $Fg; Font = (New-Object Drawing.Font('Segoe UI', 10)) }
+$f = New-Object Windows.Forms.Form -Property @{ Text = 'larptown'; ClientSize = '440,628'; StartPosition = 'CenterScreen'; FormBorderStyle = 'FixedSingle'; MaximizeBox = $false; BackColor = $Bg; ForeColor = $Fg; Font = (New-Object Drawing.Font('Segoe UI', 10)) }
 $title = New-Object Windows.Forms.Label -Property @{ Text = 'larptown'; Font = (New-Object Drawing.Font('Segoe UI Semibold', 24)); Location = '18,12'; AutoSize = $true }
 $sub = New-Object Windows.Forms.Label -Property @{ Text = $(if ($cardGb) { "$card, $cardGb GB" } else { $card }); ForeColor = $Subtle; Location = '24,60'; AutoSize = $true }
 $bar = New-Object Windows.Forms.Panel -Property @{ Location = '22,90'; Size = '396,3'; BackColor = $Accent }
-$panel = New-Object Windows.Forms.Panel -Property @{ Location = '22,108'; Size = '396,272'; BackColor = $CardBg }
+$panel = New-Object Windows.Forms.Panel -Property @{ Location = '22,108'; Size = '396,310'; BackColor = $CardBg }
 $f.Controls.AddRange(@($title, $sub, $bar, $panel))
 $script:y = 16
 function Add-Choice($label, $items, $sel) {
@@ -45,6 +45,7 @@ $cons = Add-Choice 'Console' @('Series X (16 GB cards)', 'Series S (8 to 12 GB c
 $res  = Add-Choice 'Resolution' @('4K (3840x2160)', '1440p (2560x1440)', '1080p (1920x1080)') (Get-Last 'Resolution' 0)
 $qual = Add-Choice 'Render scale' @('Performance (0.5)', 'Balanced (0.58)', 'Quality (0.667)', 'Ultra quality (0.77)', 'Native (1.0)') (Get-Last 'Quality' 0)
 $disp = Add-Choice 'Display' @('Fullscreen', 'Windowed') (Get-Last 'Display' 0)
+$mem  = Add-Choice 'Memory limit' @('Automatic', '14 GB', '12 GB', '10 GB', '8 GB') (Get-Last 'Memory' 0)
 $script:y += 4
 $intro = Add-Check 'Skip the intro movie' (Get-Last 'SkipIntro' $true)
 $perf  = Add-Check 'Performance panel (F9 in the game)' (Get-Last 'Perf' $false)
@@ -56,12 +57,12 @@ function Update-Note {
 }
 $cons.Add_SelectedIndexChanged({ Update-Note }); Update-Note
 
-$folderB = Add-Button 'Game folder...' '22,394' '128,34'
-$fsrB    = Add-Button 'Get FSR' '156,394' '128,34'
-$stop    = Add-Button 'Close game' '290,394' '128,34'
-$play = New-Object Windows.Forms.Button -Property @{ Text = 'PLAY'; Location = '22,442'; Size = '396,56'; FlatStyle = 'Flat'; BackColor = $Accent; ForeColor = $AccentFg; Font = (New-Object Drawing.Font('Segoe UI Semibold', 16)) }
+$folderB = Add-Button 'Game folder...' '22,432' '128,34'
+$fsrB    = Add-Button 'Get FSR' '156,432' '128,34'
+$stop    = Add-Button 'Close game' '290,432' '128,34'
+$play = New-Object Windows.Forms.Button -Property @{ Text = 'PLAY'; Location = '22,480'; Size = '396,56'; FlatStyle = 'Flat'; BackColor = $Accent; ForeColor = $AccentFg; Font = (New-Object Drawing.Font('Segoe UI Semibold', 16)) }
 $play.FlatAppearance.BorderSize = 0; $f.Controls.Add($play); $f.AcceptButton = $play
-$status = New-Object Windows.Forms.Label -Property @{ Location = '22,510'; Size = '396,68'; ForeColor = $Muted }
+$status = New-Object Windows.Forms.Label -Property @{ Location = '22,548'; Size = '396,68'; ForeColor = $Muted }
 $f.Controls.Add($status)
 
 function Get-GameFolder {
@@ -93,11 +94,14 @@ $folderB.Add_Click({ Select-GameFolder })
 $fsrB.Add_Click({ Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $PSScriptRoot 'get-fsr.ps1')`"" -Wait; Update-State })
 $play.Add_Click({
     if (-not (Get-GameFolder)) { Select-GameFolder; if (-not (Get-GameFolder)) { return } }
-    [pscustomobject]@{ Console = $cons.SelectedIndex; Resolution = $res.SelectedIndex; Quality = $qual.SelectedIndex; Display = $disp.SelectedIndex; SkipIntro = $intro.Checked; Perf = $perf.Checked } | ConvertTo-Json | Set-Content -LiteralPath $cfg -Encoding UTF8
+    [pscustomobject]@{ Console = $cons.SelectedIndex; Resolution = $res.SelectedIndex; Quality = $qual.SelectedIndex; Display = $disp.SelectedIndex; Memory = $mem.SelectedIndex; SkipIntro = $intro.Checked; Perf = $perf.Checked } | ConvertTo-Json | Set-Content -LiteralPath $cfg -Encoding UTF8
     $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $PSScriptRoot 'run-perf.ps1')`"",
         '-Console', @('series-x', 'series-s')[$cons.SelectedIndex], '-Scale', @('0.5', '0.58', '0.667', '0.77', '1.0')[$qual.SelectedIndex],
         '-Display', @('borderless', 'windowed')[$disp.SelectedIndex], '-LogFile', "`"$(Join-Path $PSScriptRoot 'larptown.log')`"")
     if ($cons.SelectedIndex -eq 0) { $a += @('-Resolution', @('3840x2160', '2560x1440', '1920x1080')[$res.SelectedIndex]) }
+    # Series X on a card under 15 GB: the documented texture budget for 12 GB cards. Series S keeps its own.
+    if ($cons.SelectedIndex -eq 0 -and $small) { $a += @('-StreamBudget', '3000') }
+    if ($mem.SelectedIndex -gt 0) { $a += @('-CardBudget', @('0', '14336', '12288', '10240', '8192')[$mem.SelectedIndex]) }
     if ($intro.Checked) { $a += '-SkipIntro' }; if ($perf.Checked) { $a += '-Perf' }
     $script:startedAt = Get-Date; $script:runner = Start-Process powershell.exe -ArgumentList $a -WindowStyle Hidden -PassThru; $null = $script:runner.Handle; Update-State
 })

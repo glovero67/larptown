@@ -13,6 +13,8 @@ param(
     [string]$Display = '',
     [string]$Resolution = '',
     [string]$LogFile = '',
+    [int]$StreamBudget = 0,
+    [int]$CardBudget = 0,
     [switch]$SkipIntro,
     [switch]$Perf
 )
@@ -120,10 +122,14 @@ if ($SkipIntro) { $settings['LARP_SKIP_INTRO'] = '1' }
 if ($Perf) { $settings['LARP_PERF_OVERLAY'] = '1' }
 foreach ($k in $settings.Keys) { Set-Item "env:$k" $settings[$k]; "$k=$($settings[$k])" }
 
+# Memory limits in MB (0 = automatic): streamed textures and geometry, and the card's memory as a whole.
+$limits = @()
+if ($StreamBudget -gt 0) { $limits += @('--stream-budget', "$StreamBudget") }
+if ($CardBudget -gt 0) { $limits += @('--card-budget', "$CardBudget") }
 if ($LogFile) {
     # Started by the launcher: the log goes to a file, and larp's exit code is passed on.
-    $run = Start-Process -FilePath $Larp -ArgumentList @('run', "`"$Game`"", '--execute', '--console', $Console) -WorkingDirectory (Split-Path $Larp) -RedirectStandardError $LogFile -RedirectStandardOutput "$LogFile.out" -PassThru
+    $run = Start-Process -FilePath $Larp -ArgumentList (@('run', "`"$Game`"", '--execute', '--console', $Console) + $limits) -WorkingDirectory (Split-Path $Larp) -RedirectStandardError $LogFile -RedirectStandardOutput "$LogFile.out" -PassThru
     $null = $run.Handle; $run.WaitForExit(); exit $run.ExitCode
 }
-& $Larp run $Game --execute --console $Console
+& $Larp run $Game --execute --console $Console @limits
 exit $LASTEXITCODE

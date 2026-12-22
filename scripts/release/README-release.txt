@@ -29,6 +29,8 @@ How to start
        Console          Series S for cards with 8 to 12 GB of memory,
                         Series X for 16 GB or more
        Resolution, Render scale    lower them for more speed (Series X only)
+       Memory limit     Automatic is right for most; set it lower when other
+                        programs need the card's memory
        PLAY
   Without the launcher: get-fsr.bat once, then run-series-s.bat or run.bat.
   The first start rebuilds the pipeline cache once and takes longer.
