@@ -117,6 +117,8 @@ $settings = [ordered]@{
     LARP_NATIVE_TL         = '1'
     LARP_F16_NATIVE_PROGRAMS = '71883e40620a567a,3d002bca51069e01,f753697c1c03772b,191ecaed66eea3b1,659fe9cae59dbd88,4a399c417a239bc8,59b1ba494f18c894,d9fcb8a4425fc59b'
 }
+# Shared card memory can leave wrong colours at water's edges; Series S mode has the room to do without it.
+if ($Console -eq 'series-s') { $settings['LARP_ALIAS_SHARE'] = '0' }
 if ($FsrPath) { $settings['LARP_FSR_PATH'] = $FsrPath }
 # Saves and derived data: %LOCALAPPDATA%\larp unless a folder is given.
 if ($DataDir) { $settings['LARP_DATA_DIR'] = $DataDir }
