@@ -43,7 +43,7 @@ function Add-Button($text, $at, $size) {
 }
 $cons = Add-Choice 'Console' @('Series X (16 GB cards)', 'Series S (8 to 12 GB cards)') (Get-Last 'Console' ([int]$small))
 $res  = Add-Choice 'Resolution' @('4K (3840x2160)', '1440p (2560x1440)', '1080p (1920x1080)') (Get-Last 'Resolution' 0)
-$qual = Add-Choice 'Render scale' @('Performance (0.5)', 'Balanced (0.58)', 'Quality (0.667)', 'Ultra quality (0.77)', 'Native (1.0)') (Get-Last 'Quality' 0)
+$qual = Add-Choice 'Render scale' @('Performance (0.5)', 'Balanced (0.58)', 'Quality (0.667)', 'Ultra quality (0.77)', 'Native (1.0)') (Get-Last 'Quality' $(if ($small) { 3 } else { 0 }))
 $disp = Add-Choice 'Display' @('Fullscreen', 'Windowed') (Get-Last 'Display' 0)
 $mem  = Add-Choice 'Memory limit' @('Automatic', '14 GB', '12 GB', '10 GB', '8 GB') (Get-Last 'Memory' 0)
 $script:y += 4
@@ -52,8 +52,8 @@ $perf  = Add-Check 'Performance panel (F9 in the game)' (Get-Last 'Perf' $false)
 $note = New-Object Windows.Forms.Label -Property @{ Location = "16,$($script:y + 2)"; Size = '372,20'; ForeColor = $Subtle; Font = (New-Object Drawing.Font('Segoe UI', 8.5)) }
 $panel.Controls.Add($note)
 function Update-Note {
-    $s = $cons.SelectedIndex -eq 1; $res.Enabled = -not $s; $qual.Enabled = -not $s
-    $note.Text = if ($s) { 'Series S sets its own resolution and render scale.' } else { 'Lower the resolution or the render scale for more speed.' }
+    $s = $cons.SelectedIndex -eq 1; $res.Enabled = -not $s
+    $note.Text = if ($s) { 'Series S is 1080p: 0.77 or 0.667 suit it, 0.5 is blurry.' } else { 'Lower the resolution or the render scale for more speed.' }
 }
 $cons.Add_SelectedIndexChanged({ Update-Note }); Update-Note
 

@@ -28,7 +28,10 @@ How to start
                         stays under AMD's licence.
        Console          Series S for cards with 8 to 12 GB of memory,
                         Series X for 16 GB or more
-       Resolution, Render scale    lower them for more speed (Series X only)
+       Resolution       lower it for more speed (Series X only; Series S is
+                        1080p)
+       Render scale     lower it for more speed. On Series S use 0.77 or
+                        0.667: 0.5 is blurry at 1080p
        Memory limit     Automatic is right for most; set it lower when other
                         programs need the card's memory
        PLAY
