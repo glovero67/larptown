@@ -15,6 +15,8 @@ param(
     [string]$LogFile = '',
     [int]$StreamBudget = 0,
     [int]$CardBudget = 0,
+    [string]$DataDir = '',
+    [string]$CacheDir = '',
     [switch]$SkipIntro,
     [switch]$Perf
 )
@@ -116,6 +118,9 @@ $settings = [ordered]@{
     LARP_F16_NATIVE_PROGRAMS = '71883e40620a567a,3d002bca51069e01,f753697c1c03772b,191ecaed66eea3b1,659fe9cae59dbd88,4a399c417a239bc8,59b1ba494f18c894,d9fcb8a4425fc59b'
 }
 if ($FsrPath) { $settings['LARP_FSR_PATH'] = $FsrPath }
+# Saves and derived data: %LOCALAPPDATA%\larp unless a folder is given.
+if ($DataDir) { $settings['LARP_DATA_DIR'] = $DataDir }
+if ($CacheDir) { $settings['LARP_CACHE_DIR'] = $CacheDir }
 if ($Display) { $settings['LARP_DISPLAY_MODE'] = $Display }
 if ($Resolution) { $settings['LARP_RESOLUTION'] = $Resolution }
 if ($SkipIntro) { $settings['LARP_SKIP_INTRO'] = '1' }
