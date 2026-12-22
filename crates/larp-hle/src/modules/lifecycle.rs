@@ -166,7 +166,10 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let own = window_name(parent).map(|n| n.encode_utf16().chain([0]).collect::<Vec<u16>>());
+    let name = own.as_ref().map_or(name, |n| n.as_ptr());
+    // SAFETY: the title's own arguments, forwarded (the size fitted; a
+    // top-level window's text from `LARP_WINDOW_NAME` when set, alive here).
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -174,6 +177,15 @@ pub extern "system" fn CreateWindowExW(
     };
     hook(hwnd);
     hwnd
+}
+
+/// `LARP_WINDOW_NAME`, for a top-level window: the text it shows instead of
+/// the title's own. Unset or empty: none.
+fn window_name(parent: HWND) -> Option<String> {
+    if !parent.is_null() {
+        return None;
+    }
+    std::env::var("LARP_WINDOW_NAME").ok().filter(|s| !s.is_empty())
 }
 
 /// See [`CreateWindowExW`].
@@ -192,7 +204,9 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let own = window_name(parent).and_then(|n| std::ffi::CString::new(n).ok());
+    let name = own.as_ref().map_or(name, |n| n.as_ptr().cast());
+    // SAFETY: as in [`CreateWindowExW`].
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -468,6 +482,7 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    super::xgamesave::drain_on_exit();
     // The lines still queued (`LARP_LOG_ASYNC=1`).
     larp_core::logging::flush();
     // SAFETY: ends this process, as the console ends a suspended title.

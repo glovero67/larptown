@@ -117,17 +117,51 @@ impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
     /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST).max(slack()))
     }
 
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`]
+    /// ([`SLACK_RESERVE_MOST`] with `LARP_CARD_SLACK_MB`).
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        let most = if slack() > 0 { SLACK_RESERVE_MOST } else { RESERVE_MOST };
+        (self.budget / 16).clamp(RESERVE_LEAST, most)
     }
 }
+
+/// `LARP_CARD_SLACK_MB=<n>` in bytes; 0 (off, the default) when unset, 0 or
+/// not a number. With it the card is left room the system needs no eviction
+/// for: the target ([`Figures::target`], what the kept mip textures, the
+/// streamed textures' heaps and the copies placed on the card go by) is at
+/// least `n` MB under the budget instead of a sixteenth of it; the copies
+/// placed on the card ([`may_place`]) stay under that target too; and the
+/// free space the streamed textures' heaps are held at is at most
+/// [`SLACK_RESERVE_MOST`]. The system's use already counts the free space
+/// inside the layer's heaps, so that space is use here too: the lower
+/// target has `crate::mips` drop kept textures and the heaps grow less, and
+/// what is given up is free space the layer held, not what the title shows.
+fn slack() -> u64 {
+    static SLACK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SLACK.get_or_init(|| {
+        let mb = parse_slack(std::env::var("LARP_CARD_SLACK_MB").ok().as_deref());
+        if mb > 0 {
+            tracing::info!(mb, "card memory: the target is at least this far under the budget (LARP_CARD_SLACK_MB)");
+        }
+        mb << 20
+    })
+}
+
+/// `LARP_CARD_SLACK_MB`'s value in MB (at most 64 GB); 0 when unset or not a
+/// number.
+fn parse_slack(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(64 << 10)
+}
+
+/// The most free space held in the streamed textures' heaps with
+/// `LARP_CARD_SLACK_MB`.
+const SLACK_RESERVE_MOST: u64 = 512 << 20;
 
 /// The least margin between the budget and the target.
 const MARGIN_LEAST: u64 = 256 << 20;
@@ -192,6 +226,31 @@ pub(crate) fn last_figures() -> Option<Figures> {
     LOOK.try_lock().ok()?.figures
 }
 
+/// `LARP_HEAP_TRIM=1` (off by default): while the card's use is past the
+/// target, the layer's heaps on the card keep no empty spare: an emptied
+/// heap of placed buffers on the card is released at once
+/// (`crate::heaps`), and the streamed textures' empty heaps are released
+/// and their pools' heaps sorted fullest first about once a second, their
+/// textures placed best-fit (`crate::texheap`). Free space the layer
+/// holds is use by the system's count; this gives it back sooner, for a
+/// heap made again where the use falls.
+pub(crate) fn heap_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_HEAP_TRIM").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("LARP_HEAP_TRIM=1: past the card's target, the layer's empty heaps on the card are released at once");
+        }
+        on
+    })
+}
+
+/// [`heap_trim`] and the use past the target at the last look (no new
+/// look, no lock waited for: callers hold locks of their own).
+pub(crate) fn trim_now() -> bool {
+    heap_trim() && last_figures().is_some_and(|f| f.used > f.target())
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
@@ -253,7 +312,9 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    // `LARP_CARD_SLACK_MB`: under the target as well ([`slack`]).
+    let bound = if slack() > 0 { (f.budget / 10 * 8).min(f.target()) } else { f.budget / 10 * 8 };
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= bound;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -373,9 +434,13 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block()),
             mb(all.saturating_sub(pooled))
-        )
+        ) + &crate::texheap::ahead().map_or(String::new(), |[made, has, taken, dropped]| {
+            format!(
+                " (LARP_TEXHEAP_AHEAD: {made} spare heaps made ahead, {has} there, {taken} taken by a texture, {dropped} \n                 released past the target, so far)"
+            )
+        })
     });
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
@@ -401,7 +466,17 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::packs_on;
+    use super::{packs_on, parse_slack};
+
+    #[test]
+    fn the_slack_is_off_unless_a_number() {
+        assert_eq!(parse_slack(None), 0);
+        assert_eq!(parse_slack(Some("")), 0);
+        assert_eq!(parse_slack(Some("off")), 0);
+        assert_eq!(parse_slack(Some("-5")), 0);
+        assert_eq!(parse_slack(Some(" 1536 ")), 1536);
+        assert_eq!(parse_slack(Some("999999999")), 64 << 10);
+    }
 
     #[test]
     fn copies_are_packed_only_on_an_amd_card_short_of_memory() {

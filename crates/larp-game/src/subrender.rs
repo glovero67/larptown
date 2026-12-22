@@ -152,9 +152,47 @@ pub struct Particles {
     pub uses: &'static [(usize, usize)],
 }
 
+/// The title's queue of render-phase tasks (`apps/larp` `phases.rs`): a
+/// ring of 128 task pointers under a lock, which `frame_run_render_phases`
+/// pushes to and the recording threads pop from, first in, first out. A
+/// null pointer in it tells a thread to stand by: one is pushed for each
+/// thread when the render thread waits for the tasks made so far, behind
+/// all of them.
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseQueue {
+    /// In `frame_run_render_phases`, the call that fills a task's record
+    /// (rcx) right before the record is pushed.
+    pub made: CallSite,
+    /// In `frame_subrender_worker_main`, the call that runs a popped task
+    /// (rcx; the thread's contexts in rdx and r8).
+    pub run: CallSite,
+    /// The pop there, under the lock, up to the call that unlocks: the
+    /// index is stepped first (`mov eax, [index]; inc eax; mov [index],
+    /// eax`, the first `step` bytes), wrapped at 128, and the pointer at
+    /// it taken into r14. Nothing a call may change is read between the
+    /// lock's call and the unlock's but eax, which the step sets.
+    pub pop: Site,
+    pub step: usize,
+    /// The ring, the index of the pointer popped last, the number queued,
+    /// the tasks' records (128 of `record` bytes) and the number of
+    /// recording threads.
+    pub ring: usize,
+    pub popped: usize,
+    pub queued: usize,
+    pub records: usize,
+    pub record: usize,
+    pub threads: usize,
+    /// In a record: its phase, and the phase's class. In a phase: the
+    /// function that records it.
+    pub phase_at: usize,
+    pub class_at: usize,
+    pub function_at: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Subrender {
     pub tables: &'static [Table],
+    pub phases: PhaseQueue,
     /// The table of wait semaphores among `tables`, and
     /// `frame_sema_create(initial) -> handle`.
     pub wait_semaphores: usize,
@@ -231,6 +269,35 @@ include!("subrender_table.rs");
 
 pub(crate) const SUBRENDER: Subrender = Subrender {
     tables: TABLES,
+    phases: PhaseQueue {
+        made: CallSite { rva: 0x43C_3C67, bytes: [0xE8, 0xC4, 0x83, 0x20, 0x01] },
+        run: CallSite { rva: 0x43C_430F, bytes: [0xE8, 0x5C, 0x00, 0x00, 0x00] },
+        pop: Site {
+            rva: 0x43C_42B1,
+            old: &[
+                0x8B, 0x05, 0x95, 0x7B, 0x87, 0x05, // mov eax, [index]
+                0xFF, 0xC0, // inc eax
+                0x89, 0x05, 0x8D, 0x7B, 0x87, 0x05, // mov [index], eax
+                0x3D, 0x80, 0x00, 0x00, 0x00, // cmp eax, 128
+                0x74, 0x5C, // je: index = 0, and back
+                0x8B, 0x05, 0x80, 0x7B, 0x87, 0x05, // mov eax, [index]
+                0x48, 0x89, 0xD9, // mov rcx, rbx (the lock)
+                0x48, 0x98, // cdqe
+                0x4C, 0x8B, 0x74, 0xC5, 0x00, // mov r14, [rbp + rax*8] (the ring)
+                0xFF, 0x0D, 0x74, 0x7B, 0x87, 0x05, // dec [queued]
+            ],
+        },
+        step: 14,
+        ring: 0x9C3_BA30,
+        popped: 0x9C3_BE4C,
+        queued: 0x9C3_BE50,
+        records: 0x9C3_BE60,
+        record: 0x30,
+        threads: 0x9C3_D660,
+        phase_at: 0,
+        class_at: 8,
+        function_at: 8,
+    },
     wait_semaphores: SEMAPHORE_TABLE,
     semaphore_create: 0x166_2430,
     replay: REPLAY,
@@ -329,3 +396,28 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     // apart would share an element.
     added: &[21, 22, 23, 24, 25],
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pop `apps/larp` `phases.rs` stands in: the title steps the
+    /// index, wraps it at the ring's length, takes the pointer at it and
+    /// counts it out; the step is the first three instructions.
+    #[test]
+    fn the_phase_queues_pop_is_a_step_of_the_index_then_a_load_at_it() {
+        let q = &SUBRENDER.phases;
+        assert_eq!(q.pop.old.len(), 43);
+        assert_eq!(&q.pop.old[..q.step], [0x8B, 0x05, 0x95, 0x7B, 0x87, 0x05, 0xFF, 0xC0, 0x89, 0x05, 0x8D, 0x7B, 0x87, 0x05]);
+        // The displacements name the index three times, then the count.
+        let at = |end: usize| q.pop.rva + end + i32::from_le_bytes(q.pop.old[end - 4..end].try_into().unwrap()) as usize;
+        assert_eq!((at(6), at(14), at(27), at(43)), (q.popped, q.popped, q.popped, q.queued));
+        assert_eq!(&q.pop.old[14..19], [0x3D, 0x80, 0, 0, 0]);
+        // The ring's 128 pointers, the lock, the indexes and the count, then the records.
+        assert_eq!(q.records - q.ring, 128 * 8 + 0x30);
+        // The calls name the function that fills a record and the one that runs a task.
+        let callee = |call: &CallSite| call.rva + 5 + i32::from_le_bytes(call.bytes[1..].try_into().unwrap()) as usize;
+        assert_eq!((callee(&q.made), callee(&q.run)), (0x55C_C030, 0x43C_4370));
+        assert!(q.made.rva > SUBRENDER.run_phases && q.made.rva < q.run.rva);
+    }
+}

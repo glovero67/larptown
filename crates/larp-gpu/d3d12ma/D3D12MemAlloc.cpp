@@ -22,6 +22,7 @@
 
 #include "D3D12MemAlloc.h"
 
+#include <atomic>
 #include <combaseapi.h>
 #include <mutex>
 #include <algorithm>
@@ -4842,6 +4843,11 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
     outInfo.pPrivateData = block->PrivateData();
 }
 
+// larp's patch: with this, the worst case of `CreateAllocationRequest` below searches only the lists
+// that can hold the allocation (`larp_d3d12ma_create`, LARP_TEXHEAP_FAST_SEARCH); false: every
+// list, as released.
+std::atomic<bool> g_LarpTlsfNarrowSearch{false};
+
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
     UINT64 allocAlignment,
@@ -4985,7 +4991,26 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     }
 
     // Worst case, full search has to be done
-    while (++nextListIndex < m_ListsCount)
+    // larp's patch: a list below allocSize's holds only blocks smaller than allocSize (a block's
+    // list grows with its size), and when FindFreeBlock finds no block from sizeForNextList's list
+    // on, those lists are all empty: neither can hold the allocation, so only the lists between
+    // are searched, with the same result. Without it, every heap of a pool that cannot take a
+    // texture walks every free block it has, however small.
+    UINT32 searchEnd = m_ListsCount;
+    if (g_LarpTlsfNarrowSearch.load(std::memory_order_relaxed))
+    {
+        const UINT32 lowest = GetListIndex(allocSize);
+        if (nextListIndex + 1 < lowest)
+            nextListIndex = lowest - 1;
+        UINT32 upperIndex = 0;
+        if (FindFreeBlock(sizeForNextList, upperIndex) == NULL)
+        {
+            const UINT32 upper = GetListIndex(sizeForNextList);
+            if (upper < searchEnd)
+                searchEnd = upper;
+        }
+    }
+    while (++nextListIndex < searchEnd)
     {
         nextListBlock = m_FreeList[nextListIndex];
         while (nextListBlock)
@@ -5876,6 +5901,21 @@ private:
     // Performs single step in sorting m_Blocks. They may not be fully sorted
     // after this call.
     void IncrementallySortBlocks();
+
+public:
+    // larp's patch (`Pool::MakeSpareHeap`): the spare heap, empty, out of the empty-heap rule until
+    // an allocation is placed in it; spares taken so far.
+    HRESULT MakeSpare();
+    void DropSpare();
+    // larp's patch (`Pool::DropEmptyHeaps`).
+    void DropEmpty();
+    void GetSpares(BOOL* pHas, UINT64* pTaken);
+    void SetKeepEmpty(bool keep);
+private:
+    void HeapEvent(bool made, NormalBlock* pBlock);
+    NormalBlock* m_Spare = NULL;
+    UINT64 m_SparesTaken = 0;
+    bool m_KeepEmpty = false;
     void SortByFreeSize();
 
     HRESULT AllocatePage(
@@ -8692,6 +8732,24 @@ HRESULT BlockVector::Allocate(
     return hr;
 }
 
+// larp's patch: told of each heap a block vector makes or releases (`larp_gpu::texheap`), and
+// whether empty heaps are kept (`Pool::SetKeepEmptyHeaps`).
+extern "C" void larp_texheap_heap_event(int made, ID3D12Heap* heap, UINT64 size, const wchar_t* pool);
+
+void BlockVector::HeapEvent(bool made, NormalBlock* pBlock)
+{
+    const LPCWSTR name = m_Pool != NULL ? m_Pool->GetName() : NULL;
+    if (made && name != NULL)
+        pBlock->GetHeap()->SetName(name);
+    larp_texheap_heap_event(made ? 1 : 0, pBlock->GetHeap(), pBlock->m_pMetadata->GetSize(), name);
+}
+
+void BlockVector::SetKeepEmpty(bool keep)
+{
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    m_KeepEmpty = keep;
+}
+
 void BlockVector::Free(Allocation* hAllocation)
 {
     NormalBlock* pBlockToDelete = NULL;
@@ -8719,7 +8777,7 @@ void BlockVector::Free(Allocation* hAllocation)
         {
             // Already has empty Allocation. We don't want to have two, so delete this one.
             if ((m_HasEmptyBlock || budgetExceeded) &&
-                blockCount > m_MinBlockCount)
+                blockCount > m_MinBlockCount && !m_KeepEmpty)
             {
                 pBlockToDelete = pBlock;
                 Remove(pBlock);
@@ -8732,10 +8790,10 @@ void BlockVector::Free(Allocation* hAllocation)
         }
         // pBlock didn't become empty, but we have another empty block - find and free that one.
         // (This is optional, heuristics.)
-        else if (m_HasEmptyBlock && blockCount > m_MinBlockCount)
+        else if (m_HasEmptyBlock && blockCount > m_MinBlockCount && !m_KeepEmpty)
         {
             NormalBlock* pLastBlock = m_Blocks.back();
-            if (pLastBlock->m_pMetadata->IsEmpty())
+            if (pLastBlock->m_pMetadata->IsEmpty() && pLastBlock != m_Spare)
             {
                 pBlockToDelete = pLastBlock;
                 m_Blocks.pop_back();
@@ -8750,6 +8808,7 @@ void BlockVector::Free(Allocation* hAllocation)
     // lock, for performance reason.
     if (pBlockToDelete != NULL)
     {
+        HeapEvent(false, pBlockToDelete);
         D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
     }
 }
@@ -9070,6 +9129,12 @@ HRESULT BlockVector::CommitAllocationRequest(
     // We no longer have an empty Allocation.
     if (pBlock->m_pMetadata->IsEmpty())
         m_HasEmptyBlock = false;
+    // larp's patch: the spare heap taken into use.
+    if (pBlock == m_Spare)
+    {
+        m_Spare = NULL;
+        ++m_SparesTaken;
+    }
 
     *pAllocation = m_hAllocator->GetAllocationObjectAllocator().Allocate(m_hAllocator, size, alignment);
     pBlock->m_pMetadata->Alloc(allocRequest, size, *pAllocation);
@@ -9081,6 +9146,111 @@ HRESULT BlockVector::CommitAllocationRequest(
     m_hAllocator->m_Budget.AddAllocation(m_hAllocator->HeapPropertiesToMemorySegmentGroup(m_HeapProps), size);
 
     return S_OK;
+}
+
+// larp's patch: the heap is made with no lock held (a creation took 100 ms and more near the budget).
+HRESULT BlockVector::MakeSpare()
+{
+    UINT id;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (m_Spare != NULL)
+            return S_FALSE;
+        if (m_Blocks.size() >= m_MaxBlockCount)
+            return E_OUTOFMEMORY;
+        id = m_NextBlockId++;
+    }
+    NormalBlock* const pBlock = D3D12MA_NEW(m_hAllocator->GetAllocs(), NormalBlock)(
+        m_hAllocator,
+        this,
+        m_HeapProps,
+        m_HeapFlags,
+        m_PreferredBlockSize,
+        id);
+    HRESULT hr = pBlock->Init(m_Algorithm, m_ProtectedSession, m_DenyMsaaTextures);
+    if (FAILED(hr))
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);
+        return hr;
+    }
+    m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (m_Spare == NULL)
+        {
+            m_Blocks.push_back(pBlock);
+            m_Spare = pBlock;
+            // The one empty heap kept: a heap emptied meanwhile goes.
+            m_HasEmptyBlock = true;
+            HeapEvent(true, pBlock);
+            return S_OK;
+        }
+    }
+    D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);
+    return S_FALSE;
+}
+
+void BlockVector::DropSpare()
+{
+    NormalBlock* pBlockToDelete = NULL;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (m_Spare == NULL)
+            return;
+        pBlockToDelete = m_Spare;
+        m_Spare = NULL;
+        Remove(pBlockToDelete);
+        m_HasEmptyBlock = false;
+        for (size_t i = 0; i < m_Blocks.size(); ++i)
+        {
+            if (m_Blocks[i]->m_pMetadata->IsEmpty())
+                m_HasEmptyBlock = true;
+        }
+    }
+    HeapEvent(false, pBlockToDelete);
+    D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
+}
+
+void BlockVector::DropEmpty()
+{
+    for (;;)
+    {
+        NormalBlock* pBlockToDelete = NULL;
+        {
+            MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+            if (m_KeepEmpty)
+                return;
+            for (size_t i = 0; i < m_Blocks.size() && m_Blocks.size() > m_MinBlockCount; ++i)
+            {
+                if (m_Blocks[i] != m_Spare && m_Blocks[i]->m_pMetadata->IsEmpty())
+                {
+                    pBlockToDelete = m_Blocks[i];
+                    m_Blocks.remove(i);
+                    break;
+                }
+            }
+            if (pBlockToDelete == NULL)
+            {
+                SortByFreeSize();
+                return;
+            }
+            m_HasEmptyBlock = false;
+            for (size_t i = 0; i < m_Blocks.size(); ++i)
+            {
+                if (m_Blocks[i]->m_pMetadata->IsEmpty())
+                    m_HasEmptyBlock = true;
+            }
+        }
+        HeapEvent(false, pBlockToDelete);
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
+    }
+}
+
+void BlockVector::GetSpares(BOOL* pHas, UINT64* pTaken)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    *pHas = m_Spare != NULL;
+    *pTaken = m_SparesTaken;
 }
 
 HRESULT BlockVector::CreateBlock(
@@ -9104,6 +9274,7 @@ HRESULT BlockVector::CreateBlock(
     m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
 
     m_Blocks.push_back(pBlock);
+    HeapEvent(true, pBlock);
     if (pNewBlockIndex != NULL)
     {
         *pNewBlockIndex = m_Blocks.size() - 1;
@@ -10188,6 +10359,31 @@ HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, Defragment
     AllocatorPimpl* allocator = m_Pimpl->GetAllocator();
     *ppContext = D3D12MA_NEW(allocator->GetAllocs(), DefragmentationContext)(allocator, *pDesc, m_Pimpl->GetBlockVector());
     return S_OK;
+}
+
+HRESULT Pool::MakeSpareHeap()
+{
+    return m_Pimpl->GetBlockVector()->MakeSpare();
+}
+
+void Pool::DropSpareHeap()
+{
+    m_Pimpl->GetBlockVector()->DropSpare();
+}
+
+void Pool::GetSpareHeaps(BOOL* pHas, UINT64* pTaken)
+{
+    m_Pimpl->GetBlockVector()->GetSpares(pHas, pTaken);
+}
+
+void Pool::SetKeepEmptyHeaps(BOOL keep)
+{
+    m_Pimpl->GetBlockVector()->SetKeepEmpty(keep != FALSE);
+}
+
+void Pool::DropEmptyHeaps()
+{
+    m_Pimpl->GetBlockVector()->DropEmpty();
 }
 
 void Pool::ReleaseThis()

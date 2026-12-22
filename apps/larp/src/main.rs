@@ -23,6 +23,7 @@ mod recommend;
 mod run;
 mod shader;
 mod startup_report;
+mod phases;
 mod subrender;
 mod translate;
 mod ziplogs;

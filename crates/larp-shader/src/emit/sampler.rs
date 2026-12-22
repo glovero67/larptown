@@ -71,4 +71,30 @@ impl StaticSampler {
             max_lod,
         }
     }
+    /// Decodes the four sampler words for an instruction that compares or not.
+    /// A comparison replaces the 2-bit reduction type (bits 7..8): a minimum
+    /// (0x100) sampler becomes comparison (0x80), not maximum (0x180) as
+    /// OR-ing 0x80 in would make it.
+    pub fn from_words_for(words: [u32; 4], compares: bool) -> Self {
+        let mut sampler = Self::from_words(words);
+        if compares {
+            sampler.filter = (sampler.filter & !0x180) | 0x80;
+        }
+        sampler
+    }
+}
+
+#[cfg(test)]
+mod compare_tests {
+    use super::*;
+
+    #[test]
+    fn comparison_replaces_the_reduction_bits() {
+        let trilinear = 1 << 20 | 1 << 22 | 2 << 26;
+        for (reduction, plain) in [(0u32, 0x00), (1, 0x100), (2, 0x180)] {
+            let words = [reduction << 29, 0, trilinear, 0];
+            assert_eq!(StaticSampler::from_words_for(words, false).filter & 0x180, plain);
+            assert_eq!(StaticSampler::from_words_for(words, true).filter & 0x180, 0x80, "reduction {reduction}");
+        }
+    }
 }

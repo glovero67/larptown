@@ -16,18 +16,24 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod heappass;
+mod argscheck;
+mod asyncres;
 mod askwhy;
 mod texheap;
+mod texreuse;
 mod barriers;
 mod byteviews;
 mod pix;
 mod made;
 mod heaps;
 mod sparse;
+mod spin;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;

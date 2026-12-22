@@ -84,7 +84,7 @@ jobs:
             "Microsoft Direct3D 12 Agility SDK $env:AGILITY_VERSION. Licence: https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/$env:AGILITY_VERSION/License" | Set-Content "$stage\D3D12\LICENSE.txt" -Encoding ascii
           }
 
-          Copy-Item scripts\run-perf.ps1, scripts\release\run.bat, scripts\release\get-fsr.ps1, LICENSE $stage
+          Copy-Item scripts\run-perf.ps1, scripts\release\run.bat, scripts\release\run-series-s.bat, scripts\release\get-fsr.bat, scripts\release\get-fsr.ps1, LICENSE $stage
           $readme = (Get-Content scripts\release\README-release.txt -Raw).
             Replace('@TAG@', $env:RELEASE_TAG).
             Replace('@AGILITY@', $env:AGILITY_VERSION).
@@ -124,7 +124,7 @@ jobs:
           $notes = @"
           larptown $env:RELEASE_TAG for Windows x64: ``larp.exe`` with the AMD RDNA 2 performance launcher. Tested on RDNA 2 only.
 
-          You need your own copy of the game; no game files are included. FSR is not included either: run ``get-fsr.ps1`` from the package to fetch it from AMD's SDK repository. See ``README-release.txt`` in the zip.
+          You need your own copy of the game; no game files are included. FSR is not included either: run ``get-fsr.bat`` from the package to fetch it from AMD's SDK repository. See ``README-release.txt`` in the zip.
 
           Licence: GPL-3.0-or-later. Source of this build: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/tree/$env:RELEASE_TAG
           "@

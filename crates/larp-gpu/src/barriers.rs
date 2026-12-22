@@ -601,6 +601,48 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
     ]
 }
 
+/// `LARP_TWIN_FAST=1` (opt-in, runtime only): the pass that draws a depth
+/// plane's twin into the plane leaves the texture in DEPTH_STENCIL_WRITE
+/// and the title's entry that takes it out of UNORDERED_ACCESS starts from
+/// there ([`twin_fused_entry`], [`fuse_back`]): one whole-texture layout
+/// change (DEPTH_STENCIL_WRITE -> COMMON, the depth expand) less per such
+/// entry. Where that cannot be shown to equal the two barriers, the pass
+/// takes the texture back to COMMON as without the switch (counted,
+/// `crate::resource::TWIN_FAST`).
+pub(crate) fn twin_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_TWIN_FAST"))
+}
+
+/// [`twin_fast`]: the one entry of `textures` the pass's barrier back
+/// (`depth_written`'s second) may be folded into, for an entry taking the
+/// range `sub` of the depth texture `resource` out of UNORDERED_ACCESS.
+/// Only where the two barriers in a row (back, then the entry) equal the
+/// entry from DEPTH_STENCIL_WRITE: the range and the entry's are the whole
+/// texture, as the barrier back's is; the entry starts in COMMON (the
+/// barrier back's end); no other entry of the call names the texture (one
+/// pass, nothing between); no flags (a discard's meaning depends on the
+/// layout before).
+pub(crate) fn twin_fused_entry(textures: &[Texture], resource: *mut core::ffi::c_void, sub: [u32; 6]) -> Option<usize> {
+    if sub != WHOLE {
+        return None;
+    }
+    let mut naming = textures.iter().enumerate().filter(|(_, t)| t.resource == resource);
+    let (at, t) = naming.next()?;
+    if naming.next().is_some() || t.sub != WHOLE || t.layout[0] != LAYOUT_COMMON || t.flags != 0 {
+        return None;
+    }
+    Some(at)
+}
+
+/// [`twin_fast`]: entry `t` from where the pass left the texture (the
+/// barrier back's start, `back`) instead of COMMON; its after side stays.
+pub(crate) fn fuse_back(t: &mut Texture, back: &Texture) {
+    t.sync[0] = back.sync[0];
+    t.access[0] = back.access[0];
+    t.layout[0] = back.layout[0];
+}
+
 /// A global barrier: sync before and after, access before and after
 /// (`D3D12_GLOBAL_BARRIER`'s layout).
 #[repr(C)]
@@ -785,6 +827,14 @@ pub(crate) struct Read {
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
+    /// The places in `textures` of the entries [`zeroes`] picked: each
+    /// is recorded first as a barrier to RENDER_TARGET, its subresources
+    /// cleared to zero, then taken on to the layout the title named
+    /// ([`title_groups`]).
+    zeroed: Vec<usize>,
+    /// The call is on a direct list, the only kind a target can be cleared
+    /// on ([`zeroes`]).
+    direct: bool,
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -810,6 +860,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
+    read.zeroed.clear();
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -973,6 +1024,9 @@ impl Read {
             } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((false, at, twin, r.sub));
             }
+        }
+        if self.direct && zeroes(r, &copy.texture) {
+            self.zeroed.push(self.textures.len());
         }
         self.textures.push(Texture {
             sync: [before.2, after.2],
@@ -1266,9 +1320,182 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// The sync bits a compute list's barriers take: every stage but the
+/// graphics ones (draw, index input, vertex and pixel shading, depth,
+/// targets, resolve), the clear of an unordered view and video. (These
+/// sets and [`compute_layout`] are what the D3D12 runtime takes in a
+/// compute list: with any other bit or layout the list does not close,
+/// tried bit by bit on the software adapter.)
+const COMPUTE_SYNC: u32 = SYNC_ALL
+    | SYNC_COMPUTE_SHADING
+    | SYNC_RAYTRACING
+    | SYNC_COPY
+    | SYNC_EXECUTE_INDIRECT
+    | SYNC_ALL_SHADING
+    | SYNC_NON_PIXEL_SHADING
+    | SYNC_EMIT_RTAS_INFO
+    | SYNC_BUILD_RTAS
+    | SYNC_COPY_RTAS;
+const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
+const SYNC_EMIT_RTAS_INFO: u32 = 0x4000;
+/// The access bits they take: what a compute shader, a copy or an
+/// acceleration structure's build reads and writes.
+const COMPUTE_ACCESS: u32 = ACCESS_CONSTANT_BUFFER
+    | ACCESS_UNORDERED_ACCESS
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_INDIRECT_ARGUMENT
+    | ACCESS_COPY_DEST
+    | ACCESS_COPY_SOURCE
+    | ACCESS_RTAS_READ
+    | ACCESS_RTAS_WRITE;
+
+/// Whether a compute list's barriers name texture layout `layout`: the
+/// layouts of no queue's own that a compute shader or a copy uses, and the
+/// compute queue's own (24 to 29). Not a target's, a depth target's, a
+/// resolve's, a shading-rate image's or the direct queue's own.
+fn compute_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_UNDEFINED
+            | LAYOUT_COMMON
+            | LAYOUT_GENERIC_READ
+            | LAYOUT_UNORDERED_ACCESS
+            | LAYOUT_SHADER_RESOURCE
+            | LAYOUT_COPY_SOURCE
+            | LAYOUT_COPY_DEST
+            | 24..=29
+    )
+}
+
+/// One side of a barrier, `(sync, access)`, as a compute list takes it
+/// (`None`: as it is). A sync that names a graphics stage becomes ALL,
+/// which waits for at least as much; the access loses the bits of the
+/// graphics stages, which nothing a compute list runs has (none left:
+/// any access).
+fn compute_side(sync: u32, access: u32) -> Option<(u32, u32)> {
+    let narrowed = if access == ACCESS_NO_ACCESS { access } else { access & COMPUTE_ACCESS };
+    // (Any access goes with every stage.)
+    let widened = if sync & !COMPUTE_SYNC != 0 || (narrowed == ACCESS_COMMON && access != ACCESS_COMMON) { SYNC_ALL } else { sync };
+    ((narrowed, widened) != (access, sync)).then_some((widened, narrowed))
+}
+
+/// A texture barrier of a compute list's that names a layout of the
+/// graphics stages ([`compute_layout`]), which a compute list cannot
+/// record: kept for a list of the graphics queue's
+/// (`crate::host::Host::moved_send`), ahead of the submission where the
+/// texture leaves such a layout (the compute list finds it in the layout
+/// it uses), behind it where it only enters one. The texture is held by
+/// the list that recorded the barrier until its reset, which also forgets
+/// the barrier if the list was not submitted ([`forget_moved`]).
+struct Moved {
+    list: usize,
+    ahead: bool,
+    barrier: Texture,
+}
+
+// SAFETY: the barrier's borrowed texture is held by the host list it was
+// recorded for until that list is reset, on whichever thread.
+unsafe impl Send for Moved {}
+
+static MOVED: std::sync::Mutex<Vec<Moved>> = std::sync::Mutex::new(Vec::new());
+/// How many [`MOVED`] holds (not to lock it for nothing), and how many
+/// were ever moved, for the warning.
+static MOVED_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MOVED_EVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The barriers moved off the compute list at `list` (its raw pointer)
+/// since they were last taken or forgotten: those for ahead of its
+/// submission and those for behind it, each in recorded order.
+pub(crate) fn take_moved(list: usize) -> Option<[Vec<Texture>; 2]> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if MOVED_HELD.load(Relaxed) == 0 {
+        return None;
+    }
+    let mut moved = MOVED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = [Vec::new(), Vec::new()];
+    moved.retain(|m| {
+        if m.list == list {
+            out[usize::from(!m.ahead)].push(m.barrier);
+        }
+        m.list != list
+    });
+    MOVED_HELD.store(moved.len(), Relaxed);
+    (!(out[0].is_empty() && out[1].is_empty())).then_some(out)
+}
+
+/// The compute list at `list` is recorded anew: what was moved off its
+/// last recording and not taken goes with it.
+pub(crate) fn forget_moved(list: usize) {
+    let _ = take_moved(list);
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
+/// Into a compute list (`crate::queues::real_compute`) as such a list
+/// takes them: a global barrier that names a graphics stage becomes the
+/// full one ([`FULL`]); a texture barrier's sides are narrowed
+/// ([`compute_side`]); one between layouts a compute list does not name
+/// is not recorded here but moved to the graphics queue ([`Moved`]).
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if crate::queues::compute_list(list7) {
+        record_compute(list7, globals, textures);
+    } else {
+        record_plain(list7, globals, textures);
+    }
+}
+
+/// [`record`] into a compute list.
+fn record_compute(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    let globals: Vec<Global> = globals
+        .iter()
+        .map(|g| {
+            let changed = (0..2).any(|side| compute_side(g.sync[side], g.access[side]).is_some());
+            if changed { FULL } else { *g }
+        })
+        .collect();
+    let mut here: Vec<Texture> = Vec::with_capacity(textures.len());
+    for t in textures {
+        if compute_layout(t.layout[0]) && compute_layout(t.layout[1]) {
+            let mut t = *t;
+            for side in 0..2 {
+                if let Some((sync, access)) = compute_side(t.sync[side], t.access[side]) {
+                    (t.sync[side], t.access[side]) = (sync, access);
+                }
+            }
+            here.push(t);
+            continue;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let ahead = !compute_layout(t.layout[0]);
+        let ever = MOVED_EVER.fetch_add(1, Relaxed) + 1;
+        if ever.is_power_of_two() {
+            tracing::warn!(
+                from = t.layout[0],
+                to = t.layout[1],
+                ahead,
+                count = ever,
+                "compute queue (LARP_COMPUTE_QUEUE=compute): a texture barrier of a compute list names a layout of the \
+                 graphics stages; it is moved to the graphics queue, ahead of the list's submission or behind it"
+            );
+        }
+        let mut moved = MOVED.lock().unwrap_or_else(|e| e.into_inner());
+        moved.push(Moved { list: list7.as_raw() as usize, ahead, barrier: *t });
+        MOVED_HELD.store(moved.len(), Relaxed);
+    }
+    if !(globals.is_empty() && here.is_empty()) {
+        record_plain(list7, &globals, &here);
+    }
+}
+
+/// `LARP_FOLD_LISTS` (`crate::host::fold_lists`): title barriers a direct
+/// list of barriers alone recorded ([`record`] took them as they are),
+/// recorded again at the end of the direct list before it.
+pub(crate) fn record_folded(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    record_plain(list7, globals, textures);
+}
+
+/// [`record`], the barriers as they are.
+fn record_plain(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1306,6 +1533,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
+        // SAFETY: a plain query on a live list.
+        read.direct = unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
         self::read(count, groups, read);
         read.widen();
         read.host_access();
@@ -1329,8 +1558,27 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }
+        // `LARP_FOLD_LISTS` (`crate::host::fold_lists`): the barriers kept
+        // as recorded; a call that records copies of twins or clears too
+        // keeps its list from being folded.
+        if !read.twins.is_empty() {
+            list.fold_spoil();
+        }
+        let fast = twin_fast() && read.zeroed.is_empty();
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub);
+            use windows::core::Interface;
+            let depth = &read.copies[*at];
+            let fused = if fast { twin_fused_entry(&read.textures, depth.texture.as_raw(), *sub) } else { None };
+            match (list.twin_out(depth, twin, *sub, fused.is_some()), fused) {
+                (Some(true), Some(entry)) => {
+                    fuse_back(&mut read.textures[entry], &depth_written(depth)[1]);
+                    crate::resource::TWIN_FAST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                (Some(_), _) if fast => {
+                    crate::resource::TWIN_FAST[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                _ => {}
+            }
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
@@ -1338,7 +1586,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            if read.zeroed.is_empty() {
+                record(&list.list7, &read.kept, &read.textures);
+                list.fold_groups(&read.kept, &read.textures);
+            } else {
+                list.fold_spoil();
+                zero_textures(list, read);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1351,6 +1605,152 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twins.clear();
         read.orders_indirect
     })
+}
+
+const SYNC_RENDER_TARGET: u32 = 0x40;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
+
+/// Whether title entry `r` on host texture `texture` takes it out of the
+/// undefined layout with the discard flag straight into a layout the title
+/// only reads it in, on a render target placed in an alias pool's heap
+/// (`crate::poolheap::pooled`). The title does this to textures it then
+/// reads without having written them (the Series S profile's focus view
+/// samples two 1920x1080 targets so every frame):
+/// the console's discard of a compressed target leaves its metadata
+/// saying cleared, and the reads give zero. The host's discard leaves the
+/// memory as it is, here other members' last writes: the focus view drew
+/// them as green and yellow blocks over the top of the picture. A texture
+/// of memory of its own came out right only because its memory was new.
+/// So such a texture is cleared to zero on the host instead (typed render
+/// targets; a typeless one is left as it was).
+fn zeroes(r: &TextureRecord, texture: &ID3D12Resource) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if !discarded_into_read(r.layout, r.flags) {
+        return false;
+    }
+    // SAFETY: a plain query on a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        && desc.SampleDesc.Count <= 1
+        && !typeless(desc.Format.0 as u32)
+        && crate::poolheap::pooled(texture)
+}
+
+/// An entry from the undefined layout, with the discard flag, into a
+/// layout the title only reads a texture in ([`zeroes`]).
+fn discarded_into_read(layout: [u32; 2], flags: u32) -> bool {
+    layout[0] == LAYOUT_UNDEFINED && flags & 1 != 0 && layout[1] != LAYOUT_UNDEFINED && !written_layout(layout[1])
+}
+
+/// A typeless format (`DXGI_FORMAT_*_TYPELESS`), which a render target view
+/// cannot be made in.
+fn typeless(format: u32) -> bool {
+    matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97)
+}
+
+/// Records the call's barriers with the entries [`zeroes`] picked sent to
+/// RENDER_TARGET, clears what those name to zero, and takes them on to the
+/// layout the title named.
+fn zero_textures(list: &HostList, read: &Read) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static CLEARED: AtomicU64 = AtomicU64::new(0);
+    let mut first = read.textures.clone();
+    let mut then = Vec::with_capacity(read.zeroed.len());
+    for &i in &read.zeroed {
+        let t = read.textures[i];
+        first[i].layout[1] = LAYOUT_RENDER_TARGET;
+        first[i].access[1] = ACCESS_RENDER_TARGET;
+        first[i].sync[1] = SYNC_RENDER_TARGET;
+        then.push(Texture {
+            sync: [SYNC_RENDER_TARGET, t.sync[1]],
+            access: [ACCESS_RENDER_TARGET, t.access[1]],
+            layout: [LAYOUT_RENDER_TARGET, t.layout[1]],
+            resource: t.resource,
+            sub: t.sub,
+            flags: 0,
+        });
+    }
+    record(&list.list7, &read.kept, &first);
+    for &i in &read.zeroed {
+        let t = &read.textures[i];
+        // SAFETY: the texture is borrowed from `read.copies`, live for the call.
+        let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
+        clear_range(&list.list7, texture, t.sub);
+    }
+    record(&list.list7, &[], &then);
+    if CLEARED.fetch_add(read.zeroed.len() as u64, Relaxed) == 0 {
+        tracing::info!(
+            "alias pool: a render target the title takes to a read layout with discard is cleared to zero, as the console's \
+             discard leaves it (said once)"
+        );
+    }
+}
+
+/// Clears subresource range `sub` (a [`Texture::sub`]) of render target
+/// `texture`, in RENDER_TARGET, to zero.
+fn clear_range(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6]) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    thread_local! {
+        static VIEW: std::cell::OnceCell<Option<ID3D12DescriptorHeap>> = const { std::cell::OnceCell::new() };
+    }
+    // SAFETY: a plain query on a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    let mips = u32::from(desc.MipLevels).max(1);
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
+    let (mip_range, slice_range) = if sub[0] == ALL_SUBRESOURCES {
+        (0..mips, 0..slices)
+    } else if sub[1] == 0 {
+        let (mip, slice) = (sub[0] % mips, (sub[0] / mips) % slices);
+        (mip..mip + 1, slice..slice + 1)
+    } else {
+        (sub[0]..(sub[0] + sub[1]).min(mips), sub[2]..(sub[2] + sub[3].max(1)).min(slices))
+    };
+    VIEW.with(|view| {
+        let Some(heap) = view.get_or_init(|| {
+            let host = crate::host::host()?;
+            // SAFETY: a plain creation on our device.
+            unsafe {
+                host.device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+            }
+            .ok()
+        }) else {
+            return;
+        };
+        let Some(host) = crate::host::host() else { return };
+        // SAFETY: a plain query of a live heap.
+        let handle = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        for mip in mip_range {
+            for slice in slice_range.clone() {
+                let mut view = D3D12_RENDER_TARGET_VIEW_DESC { Format: desc.Format, ..Default::default() };
+                match desc.Dimension {
+                    D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+                        view.Anonymous.Texture3D = D3D12_TEX3D_RTV { MipSlice: mip, FirstWSlice: 0, WSize: u32::MAX };
+                    }
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D if desc.DepthOrArraySize > 1 => {
+                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+                        view.Anonymous.Texture2DArray =
+                            D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1, PlaneSlice: 0 };
+                    }
+                    D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+                        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                        view.Anonymous.Texture2D = D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 };
+                    }
+                    _ => return,
+                }
+                // SAFETY: our heap's one slot, a live resource and a view
+                // of a subresource it has; the clear reads the view now.
+                unsafe {
+                    host.device.CreateRenderTargetView(texture, Some(&view), handle);
+                    list.ClearRenderTargetView(handle, &[0.0; 4], None);
+                }
+            }
+        }
+    });
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
@@ -1380,6 +1780,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);
+    list.fold_groups(&[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -1900,6 +2301,76 @@ pub(crate) mod stats {
 mod tests {
     use super::*;
 
+    fn entry(resource: usize, sub: [u32; 6], layout: [u32; 2], flags: u32) -> Texture {
+        Texture {
+            sync: [SYNC_ALL, SYNC_DEPTH_STENCIL],
+            access: [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE],
+            layout,
+            resource: resource as *mut core::ffi::c_void,
+            sub,
+            flags,
+        }
+    }
+
+    /// LARP_TWIN_FAST folds the pass's barrier back only into the one
+    /// whole, flagless entry of that texture that starts in COMMON.
+    #[test]
+    fn twin_fast_folds_only_the_one_whole_entry_from_common() {
+        let d = 0x1000usize as *mut core::ffi::c_void;
+        let out = [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE];
+        let other = entry(0x2000, WHOLE, out, 0);
+        assert_eq!(twin_fused_entry(&[other, entry(0x1000, WHOLE, out, 0)], d, WHOLE), Some(1));
+        // A range of the texture, in the twin's entry or the barrier's.
+        let range = [0, 1, 0, 1, 0, 1];
+        assert_eq!(twin_fused_entry(&[entry(0x1000, WHOLE, out, 0)], d, range), None);
+        assert_eq!(twin_fused_entry(&[entry(0x1000, range, out, 0)], d, WHOLE), None);
+        // Two entries of the texture, one not from COMMON, one with flags, none.
+        assert_eq!(twin_fused_entry(&[entry(0x1000, WHOLE, out, 0), entry(0x1000, WHOLE, out, 0)], d, WHOLE), None);
+        let generic = [LAYOUT_DIRECT_GENERIC_READ, LAYOUT_DEPTH_STENCIL_WRITE];
+        assert_eq!(twin_fused_entry(&[entry(0x1000, WHOLE, generic, 0)], d, WHOLE), None);
+        assert_eq!(twin_fused_entry(&[entry(0x1000, WHOLE, out, 1)], d, WHOLE), None);
+        assert_eq!(twin_fused_entry(&[other], d, WHOLE), None);
+    }
+
+    /// The folded entry is the barrier back's before side and the title
+    /// entry's after side, range and flags: what the two in a row did.
+    #[test]
+    fn twin_fast_fold_starts_where_the_pass_left() {
+        let back = Texture {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_ALL],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
+            layout: [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_COMMON],
+            resource: 0x1000usize as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags: 0,
+        };
+        let mut t = entry(0x1000, WHOLE, [LAYOUT_COMMON, LAYOUT_DIRECT_GENERIC_READ], 0);
+        let title = t;
+        fuse_back(&mut t, &back);
+        assert_eq!((t.sync[0], t.access[0], t.layout[0]), (back.sync[0], back.access[0], back.layout[0]));
+        assert_eq!((t.sync[1], t.access[1], t.layout[1]), (title.sync[1], title.access[1], title.layout[1]));
+        assert_eq!((t.resource, t.sub, t.flags), (title.resource, title.sub, title.flags));
+    }
+
+    /// Only an entry that discards a texture straight
+    /// into a layout it is read in is cleared; one into a layout it is then
+    /// written in, or with no discard, or out of a defined layout is not.
+    #[test]
+    fn only_a_discard_into_a_read_layout_is_cleared() {
+        let u = LAYOUT_UNDEFINED;
+        assert!(discarded_into_read([u, LAYOUT_SHADER_RESOURCE], 1));
+        assert!(discarded_into_read([u, LAYOUT_COPY_SOURCE], 1));
+        assert!(discarded_into_read([u, LAYOUT_DIRECT_GENERIC_READ], 1));
+        assert!(!discarded_into_read([u, LAYOUT_SHADER_RESOURCE], 0));
+        for written in [LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_COPY_DEST] {
+            assert!(!discarded_into_read([u, written], 1));
+        }
+        assert!(!discarded_into_read([LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE], 1));
+        assert!(!discarded_into_read([LAYOUT_SHADER_RESOURCE, u], 1));
+        // The host's own constants for the clear's barriers (D3D12's).
+        assert_eq!((SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET), (0x40, 0x8));
+    }
+
     #[test]
     fn sync_none_is_kept_only_with_no_access() {
         let cases = [
@@ -2173,5 +2644,145 @@ mod tests {
             let closed = unsafe { list7.Close() };
             assert!(closed.is_ok(), "the list with the scoped waits (ray tracing {raytracing}) does not close: {closed:?}");
         }
+    }
+
+    #[test]
+    fn a_compute_lists_barrier_sides_lose_the_graphics_stages() {
+        // As they are: what a compute list takes.
+        assert_eq!(compute_side(SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS), None);
+        assert_eq!(compute_side(SYNC_ALL, ACCESS_COMMON), None);
+        assert_eq!(compute_side(SYNC_NONE, ACCESS_NO_ACCESS), None);
+        assert_eq!(compute_side(SYNC_ALL_SHADING | SYNC_COPY, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE), None);
+        // A graphics stage in the sync: every stage.
+        assert_eq!(compute_side(0x10 | SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE), Some((SYNC_ALL, ACCESS_SHADER_RESOURCE)));
+        assert_eq!(compute_side(SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS), Some((SYNC_ALL, ACCESS_UNORDERED_ACCESS)));
+        // A graphics stage's access goes; with none left, any access of every stage.
+        assert_eq!(
+            compute_side(SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE | 0x40),
+            Some((SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE))
+        );
+        assert_eq!(compute_side(SYNC_COMPUTE_SHADING, ACCESS_DEPTH_STENCIL_WRITE), Some((SYNC_ALL, ACCESS_COMMON)));
+        for layout in [LAYOUT_UNDEFINED, 0, 1, 3, 6, 7, 8, 24, 25, 26, 27, 28, 29] {
+            assert!(compute_layout(layout), "{layout}");
+        }
+        for layout in [2, 4, 5, 9, 10, 11, 18, 19, 20, 21, 22, 23, LAYOUT_DISPLAYED] {
+            assert!(!compute_layout(layout), "{layout}");
+        }
+    }
+
+    /// Barriers with the graphics stages' sync, access and layouts, and the
+    /// legacy read states a compute list keeps, recorded as for a compute
+    /// list into one of the software adapter's: the list closes (the D3D12
+    /// runtime refuses a compute list any of what is taken out), and the
+    /// barriers between layouts of the graphics stages are kept for the
+    /// graphics queue.
+    #[test]
+    fn warp_closes_a_compute_list_with_the_barriers_as_recorded_for_it() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+
+        // SAFETY: a device and a compute list of the software adapter's.
+        let setup = unsafe {
+            (|| -> windows::core::Result<(ID3D12Device10, ID3D12CommandAllocator, ID3D12GraphicsCommandList7)> {
+                let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?.EnumWarpAdapter()?;
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+                let device = device.expect("device").cast::<ID3D12Device10>()?;
+                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+                let list: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &alloc, None)?;
+                Ok((device, alloc, list))
+            })()
+        };
+        let (device, _alloc, list7) = match setup {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("no software adapter with enhanced barriers ({e}): skipped");
+                return;
+            }
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let buffer_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 65536,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a texture and a buffer of the live device's.
+        unsafe {
+            device
+                .CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, None, None, None, &mut tex)
+                .expect("a texture in the unordered-access layout");
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+                .expect("a buffer");
+        }
+        let (tex, buffer) = (tex.expect("texture"), buffer.expect("buffer"));
+        let texture = |sync: [u32; 2], access: [u32; 2], layout: [u32; 2]| Texture {
+            sync,
+            access,
+            layout,
+            resource: tex.as_raw(),
+            sub: WHOLE,
+            flags: 0,
+        };
+        let key = list7.as_raw() as usize;
+        forget_moved(key);
+        // Globals as the title's pending syncs give them (pixel shading,
+        // targets, index input), and the layer's scoped copy wait.
+        let globals = [
+            Global { sync: [0x10 | 0x40 | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [0x8 | ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS] },
+            Global { sync: [SYNC_INDEX_INPUT, SYNC_ALL], access: [ACCESS_INDEX_BUFFER, ACCESS_COMMON] },
+            Wait::BufferCopyBefore.global_for(true, false),
+            FULL,
+        ];
+        let textures = [
+            // Unordered access to the read layout the layer gives a shader
+            // read, with a depth read's access and pixel shading's sync.
+            texture(
+                [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING | 0x10 | SYNC_COPY],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | 0x40],
+                [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ],
+            ),
+            // Into a target's layout: behind the submission, on the graphics queue.
+            texture([SYNC_ALL, 0x40], [ACCESS_COMMON, 0x8], [LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET]),
+            // Out of one: ahead of it.
+            texture([0x40, SYNC_COMPUTE_SHADING], [0x8, ACCESS_UNORDERED_ACCESS], [LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS]),
+        ];
+        record_compute(&list7, &globals, &textures);
+        let read = D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_GENERIC_READ.0 & crate::host::COMPUTE_STATES);
+        // SAFETY: an open list and a live buffer in the common state.
+        let closed = unsafe {
+            list7.ResourceBarrier(&[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list7.ResourceBarrier(&[crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+            list7.ResourceBarrier(&[crate::host::transition(&buffer, read, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list7.Close()
+        };
+        assert!(closed.is_ok(), "the compute list does not close: {closed:?}");
+        let [ahead, behind] = take_moved(key).expect("the two barriers of a target's layout are moved");
+        assert_eq!(ahead.iter().map(|t| t.layout).collect::<Vec<_>>(), [[LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS]]);
+        assert_eq!(behind.iter().map(|t| t.layout).collect::<Vec<_>>(), [[LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET]]);
+        assert_eq!((ahead[0].sync, ahead[0].access), ([0x40, SYNC_COMPUTE_SHADING], [0x8, ACCESS_UNORDERED_ACCESS]));
+        assert!(take_moved(key).is_none());
     }
 }

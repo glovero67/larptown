@@ -187,6 +187,13 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     larp_shader::emit::set_host_nvidia(nvidia);
+    // `LARP_HOST_AMD=1`: translate as for an AMD card (its defaults, such as
+    // `LARP_COHERENT_VIEWS`, and what `LARP_UMIN_SKIP` needs), as the runtime does on one.
+    let amd = std::env::var("LARP_HOST_AMD").ok().is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    });
+    larp_shader::emit::set_host_amd(amd);
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -339,6 +346,16 @@ fn translate(
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
     let _zone = larp_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
+    // `LARP_TRANSLATE_ONLY=<hash>[,<hash>...]`: every other container is passed over; with
+    // `LARP_EMIT_DUMP`, each container itself is written there as `<hash>.container`.
+    if let Ok(only) = std::env::var("LARP_TRANSLATE_ONLY") {
+        if !only.split(',').any(|h| h.trim() == hash) {
+            return;
+        }
+        if let Ok(dir) = std::env::var("LARP_EMIT_DUMP") {
+            let _ = std::fs::write(format!("{dir}/{hash}.container"), &bytes);
+        }
+    }
     t.containers += 1;
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);

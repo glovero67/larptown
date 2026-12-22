@@ -1288,7 +1288,13 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // faults into the guard like the title's own writes.
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
-        let bytes = if options & MEMORY_SOURCE == 0 {
+        // `LARP_DS_DIRECT_READ=1`: a file read whose destination is a mip
+        // buffer of the layer's own (no title page, no guard) goes straight
+        // into it, with no buffer beside and no copy. A read that fails may
+        // leave a part written: a failed buffer's levels are never uploaded
+        // (`larp_gpu::mips::landed`).
+        let direct = options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Buffer(_))) && direct_read();
+        let bytes = if options & MEMORY_SOURCE == 0 && !direct {
             let mut data = vec![0; size];
             read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
@@ -1474,6 +1480,19 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
     let mut bytes = vec![0; size];
     read_into(request, &mut bytes)?;
     Ok(Cow::Owned(bytes))
+}
+
+/// `LARP_DS_DIRECT_READ=1` (default off): plain file requests into a mip
+/// buffer are read straight into it ([`execute`]).
+fn direct_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_DS_DIRECT_READ").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("dstorage (LARP_DS_DIRECT_READ=1): plain file requests are read straight into mip buffers");
+        }
+        on
+    })
 }
 
 /// Fills `out` (the source size) from the request's file or memory.

@@ -45,7 +45,10 @@ The script sets these switches (each is described in [docs/environment-variables
 | `LARP_HEAP_DIRECT=1`, `LARP_OBJECT_DIRECT=1` | CPU-written data in CPU-mapped card memory |
 | `LARP_HOIST_PROGRAMS=39f0e9aeb156a61c` | Loop-invariant hoisting for the heaviest compute program |
 | `LARP_NATIVE_SHADERS=191ecaed66eea3b1` | Keeps one shader translated (faster than its replacement on RDNA 2) |
-| `LARP_FRAME_RATE=60` | The title's frame-rate cap |
+| `LARP_SUBMIT_AHEAD=1` | Lists are submitted from a thread of their own |
+| `LARP_ALIAS_SHARE=1`, `LARP_PACK_COPIES=1`, `LARP_CARD_HEAP_MB`, `LARP_TEXHEAP_BLOCK_MB` | Less card memory |
+| `LARP_TEX_AHEAD=1`, `LARP_MAPPED_PLACED=1`, `LARP_ASYNC_RESIDENT=1`, `LARP_UPLOAD_ARENA_AHEAD=1` | Fewer hitches while the world streams |
+| `LARP_FRAME_RATE=240` | The title's frame-rate cap (240: no practical cap) |
 
 The first start with these settings rebuilds the pipeline cache once.
 

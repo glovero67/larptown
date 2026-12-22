@@ -65,6 +65,13 @@ RWStructuredBuffer<uint> dst_args : register(u0);
 // records run empty.
 RWStructuredBuffer<uint> budget : register(u1);
 static const uint BUDGET = 1u << 27;
+// The budget's word: the guard (LARP_DRAW_CLAMP) charges one of its own,
+// so its draws cannot use up what the split dispatches run on.
+#ifdef GUARD
+#define SPENT 12
+#else
+#define SPENT 0
+#endif
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
@@ -114,6 +121,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint src_at = (args_offset / 4u) + id.x * stride_words;
     uint dst_at = id.x * stride_words;
     uint rkind = kind;
+#ifdef GUARD
+    // The guard's kind has the program's tag above its low byte.
+    rkind = kind & 0xffu;
+#endif
     uint cost = 0;
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
@@ -136,6 +147,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (want.x >= MOST_DRAW) {
             want = uint2(0, 0);
         }
+#ifdef GUARD
+        // LARP_DRAW_CLAMP: an all-ones instance count is a slot not filled
+        // either, and the instances are capped.
+        if (want.y == 0xffffffffu) {
+            want = uint2(0, 0);
+        }
+        want.y = min(want.y, GUARD_INSTANCES);
+#endif
         uint count = want.x;
         uint instances = min(want.y, (1u << 26) / max(count, 1u));
         cost = count * instances;
@@ -205,7 +224,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             group_all_fit = 1u;
         } else {
             uint before;
-            InterlockedOr(budget[0], 0, before);
+            InterlockedOr(budget[SPENT], 0, before);
             bool all_fit = false;
             while (before < BUDGET) {
                 uint next;
@@ -224,7 +243,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 }
                 if (next == before) break;
                 uint prev;
-                InterlockedCompareExchange(budget[0], before, next, prev);
+                InterlockedCompareExchange(budget[SPENT], before, next, prev);
                 if (prev == before) break;
                 before = prev;
             }
@@ -273,9 +292,23 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedAdd(budget[6], n, was);
         if (changed_count != 0) {
             InterlockedAdd(budget[5], changed_count, was);
+#ifdef GUARD
+            // The guard's own: records it changed, and the tag (bits 8 up
+            // of kind) of a program it changed one of.
+            InterlockedAdd(budget[10], changed_count, was);
+            InterlockedMax(budget[11], kind >> 8, was);
+#endif
         }
     }
     if (!active) {
+#ifdef GUARD
+        // Records past the count, up to max, run empty should the execution
+        // read a larger count than the clamp did.
+        if (id.x < records) {
+            dst_args[dst_at] = 0u;
+            dst_args[dst_at + 1u] = 0u;
+        }
+#endif
         return;
     }
     if (rkind <= 1) {
@@ -347,11 +380,16 @@ fn make() -> windows::core::Result<Clamp> {
 }
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
-    make_from(device, SOURCE)
+    make_from(device, SOURCE, None)
 }
 
-/// The clamp compiled from `source`.
-fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+/// The clamp compiled from `source`, with `defines` (a list ending in a
+/// null entry).
+fn make_from(
+    device: &ID3D12Device,
+    source: &str,
+    defines: Option<*const windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO>,
+) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -360,7 +398,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
             source.as_ptr().cast(),
             source.len(),
             s!("clamp"),
-            None,
+            defines,
             None,
             s!("main"),
             s!("cs_5_1"),
@@ -472,6 +510,72 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
+/// `LARP_DRAW_CLAMP`: the clamp compiled with `GUARD` (instances capped
+/// at `LARP_DRAW_CLAMP_INST`, all-ones instance counts run empty, records
+/// past the count up to max zeroed, the changes counted in budget words 10
+/// and 11, its budget in word 12), made with the host ([`make_at_init`]).
+fn guard() -> Option<&'static Clamp> {
+    GUARD.get_or_init(|| make_guard(&host()?.device)).as_ref()
+}
+
+static GUARD: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+
+fn make_guard(device: &ID3D12Device) -> Option<Clamp> {
+    use windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO;
+    let instances = std::ffi::CString::new(format!("{}u", crate::argscheck::clamp_instances())).ok()?;
+    let defines = [
+        D3D_SHADER_MACRO { Name: s!("GUARD"), Definition: s!("1") },
+        D3D_SHADER_MACRO { Name: s!("GUARD_INSTANCES"), Definition: windows::core::PCSTR(instances.as_ptr().cast()) },
+        D3D_SHADER_MACRO::default(),
+    ];
+    match make_from(device, SOURCE, Some(defines.as_ptr())) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!(error = %e, "no draw clamp: LARP_DRAW_CLAMP does nothing");
+            None
+        }
+    }
+}
+
+/// When the host is made, on `device`: the pipelines of the switches that
+/// are on (`LARP_ARGS_CHECK`'s check, `LARP_DRAW_CLAMP`'s guard), so that
+/// no recording thread compiles them at its first use.
+pub(crate) fn make_at_init(device: &ID3D12Device) {
+    if crate::argscheck::on() {
+        DRAW_CHECK.get_or_init(|| make_check(device));
+    }
+    if crate::argscheck::clamp_on() {
+        GUARD.get_or_init(|| make_guard(device));
+    }
+}
+
+/// `LARP_DRAW_CLAMP`: records, in `list`, the clamp of the draw or mesh
+/// records at `src` (`kind`, `stride`, `max`, the count at `count`) into a
+/// place of the list's scratch buffer, with the guard's bounds ([`guard`])
+/// and the list's budget, and the global barrier after it
+/// ([`clamp_into_at`]). The execution reads the scratch with the title's
+/// count buffer still: records from the count to `max` are zeroed. `tag`
+/// (24 bits) names the program in budget word 11 when a record changed.
+/// The scratch buffer, and where in it the records are; `None`, with
+/// nothing recorded, if the layout does not fit the clamp.
+pub(crate) fn bound_records(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    (kind, stride, max): (u32, u32, u32),
+    count: Option<(&ID3D12Resource, u64)>,
+    tag: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (kind, stride, max);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget) = (guard()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    let recorded = clamp_into_at(list, c, (&dst, at), budget, src, count, spec, (tag & 0xff_ffff) << 8);
+    if recorded {
+        crate::argscheck::clamp_recorded(at + bytes);
+    }
+    recorded.then_some((dst, at))
+}
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
@@ -506,11 +610,14 @@ pub(crate) enum Bound {
 /// By hash, in order.
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+    "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
+    "1a90e86251be0059", // IndirectApplyDiffusionInScattering: 58,320 at 2160p Quality, ~130,000 native
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze: as 1a90e86251be0059
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
@@ -657,6 +764,158 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     true
 }
 
+/// The check of draw and mesh records executed as made (`LARP_ARGS_CHECK`,
+/// `crate::argscheck`): one group reads up to `min(max, count)` records
+/// ([`CHECK_MOST`] at most) and writes one entry of eight words: the
+/// largest vertex or index count (mesh: groups in x), the largest instance
+/// count (mesh: the larger of y and z), the largest product of the two
+/// (saturating), the count buffer's value (all ones without one), `max`,
+/// the records read, the records with an all-ones word among the two, and
+/// the records that draw anything. It writes nothing else.
+const CHECK_SOURCE: &str = r#"
+cbuffer Check : register(b0) {
+    uint kind;
+    uint stride;
+    uint records;
+    uint args_offset;
+    uint has_count;
+    uint count_offset;
+};
+StructuredBuffer<uint> src_args : register(t0);
+StructuredBuffer<uint> count_buf : register(t1);
+RWStructuredBuffer<uint> entry : register(u0);
+static const uint MOST = 16384u;
+groupshared uint seen[5];
+[numthreads(64, 1, 1)]
+void main(uint gi : SV_GroupIndex) {
+    if (gi < 5u) {
+        seen[gi] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint given = 0xffffffffu;
+    uint n = records;
+    if ((has_count & 1u) != 0u) {
+        given = count_buf[count_offset / 4u];
+        n = min(n, given);
+    }
+    n = min(n, MOST);
+    uint stride_words = stride / 4u;
+    uint was;
+    for (uint i = gi; i < n; i += 64u) {
+        uint at = (args_offset / 4u) + i * stride_words;
+        uint a = src_args[at];
+        uint b = src_args[at + 1u];
+        if (kind == 10u) {
+            b = max(b, src_args[at + 2u]);
+        }
+        uint product = (b != 0u && a > 0xffffffffu / b) ? 0xffffffffu : a * b;
+        InterlockedMax(seen[0], a, was);
+        InterlockedMax(seen[1], b, was);
+        InterlockedMax(seen[2], product, was);
+        if (a == 0xffffffffu || b == 0xffffffffu) {
+            InterlockedAdd(seen[3], 1u, was);
+        }
+        if (product != 0u) {
+            InterlockedAdd(seen[4], 1u, was);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0u) {
+        entry[0] = seen[0];
+        entry[1] = seen[1];
+        entry[2] = seen[2];
+        entry[3] = given;
+        entry[4] = records;
+        entry[5] = n;
+        entry[6] = seen[3];
+        entry[7] = seen[4];
+    }
+}
+"#;
+
+/// The most records [`record_check_draws`] reads of one execution.
+#[cfg(test)]
+const CHECK_MOST: u32 = 16_384;
+
+fn draw_check() -> Option<&'static Clamp> {
+    DRAW_CHECK.get_or_init(|| make_check(&host()?.device)).as_ref()
+}
+
+static DRAW_CHECK: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+
+fn make_check(device: &ID3D12Device) -> Option<Clamp> {
+    match make_from(device, CHECK_SOURCE, None) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!(error = %e, "no indirect record check: LARP_ARGS_CHECK does nothing");
+            None
+        }
+    }
+}
+
+/// `LARP_ARGS_CHECK`: in `list`, before the execution of the draw or mesh
+/// records at `src` (`kind`, `stride`, `max`, the count at `count`: the
+/// title's, which the execution reads unless `LARP_DRAW_CLAMP` clamps
+/// them first), one group of [`CHECK_SOURCE`] that reads them and writes
+/// its eight words at `entry` (a place of the list's ring,
+/// `crate::argscheck`). Nothing the execution reads is written, so no
+/// barrier follows. Before it, the title's barrier into execute-indirect,
+/// widened to compute reads (`crate::barriers` `Read::widen`), orders its
+/// reads; the layer adds none of its own. So where the title orders a
+/// record's write before the fetch other than by such a barrier (a wait
+/// for a value, the list's cut), the check may read bytes older than the
+/// fetch does: a warning can then be false, or a bad record missed.
+/// Replaces the list's compute root signature and pipeline (callers bind
+/// theirs after). False, with nothing recorded, if the layout or the
+/// check is not there.
+pub(crate) fn record_check_draws(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, max): (u32, u32, u32),
+    entry: u64,
+) -> bool {
+    let Some(bytes) = validate_layout((kind, stride, max), src.1, count.map(|(_, off)| off)) else {
+        return false;
+    };
+    let Some(c) = draw_check() else { return false };
+    record_check_at(c, &list.list, src, count, (kind, stride, max), bytes, entry)
+}
+
+/// [`record_check_draws`] into `l` with the check `c`; `bytes`, the
+/// records' (validated).
+fn record_check_at(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, max): (u32, u32, u32),
+    bytes: u64,
+    entry: u64,
+) -> bool {
+    let Some((src_gpu, args_offset, count_gpu, has_count, count_offset)) = gpu_places(src, bytes, count) else {
+        return false;
+    };
+    if !entry.is_multiple_of(4) {
+        return false;
+    }
+    let constants = [kind, stride, max, args_offset, has_count, count_offset];
+    // SAFETY: an open list; our root signature and pipeline; the record's
+    // and count's buffers and the ring, live. Only the entry is written.
+    unsafe {
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src_gpu);
+        l.SetComputeRootShaderResourceView(2, count_gpu);
+        l.SetComputeRootUnorderedAccessView(3, entry);
+        // Not in the shader; set, as every parameter is.
+        l.SetComputeRootUnorderedAccessView(4, entry);
+        l.Dispatch(1, 1, 1);
+    }
+    true
+}
+
 /// Diagnostics, from the budget words of a list's last run (word 7: exempt
 /// records that asked more than [`PART`] groups in a dimension; word 8: the
 /// largest x one asked; word 9: the tag of a program one of them was of,
@@ -711,45 +970,56 @@ fn record_clamp_at(
     ) else {
         return false;
     };
-    // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+    // SAFETY: a live D3D12 buffer resource.
+    let dst_gpu = unsafe { dst.GetGPUVirtualAddress() + dst_at };
+    if !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
     }
-    let (src_gpu, args_offset) = match src_offset
-        .checked_add(bytes)
-        .filter(|&end| end <= u64::from(u32::MAX))
-    {
+    let Some((src_gpu, args_offset, count_gpu, has_count, count_offset)) =
+        gpu_places((src, src_offset), bytes, count)
+    else {
+        return false;
+    };
+    // `how`'s low byte goes to `has_count`, the rest above `kind`'s (the
+    // guard's program tag, [`bound_records`]).
+    let constants = [kind | (how & !0xff), stride, records, args_offset, has_count | (how & 0xff), count_offset];
+    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
+    true
+}
+
+/// Where a pass reads the records (`bytes` of them at `src`) and the count:
+/// the records' GPU address and offset from it in bytes (rebased when the
+/// offset does not fit 32 bits), the count's address, whether there is
+/// one (bit 0), and its offset. `None` if an address is not 4-byte aligned.
+fn gpu_places(
+    (src, src_offset): (&ID3D12Resource, u64),
+    bytes: u64,
+    count: Option<(&ID3D12Resource, u64)>,
+) -> Option<(u64, u32, u64, u32, u32)> {
+    // SAFETY: a live D3D12 buffer resource.
+    let src_base = unsafe { src.GetGPUVirtualAddress() };
+    if !src_base.is_multiple_of(4) {
+        return None;
+    }
+    let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
         Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
+        None => (src_base.checked_add(src_offset)?, 0),
     };
     let (count_gpu, has_count, count_offset) = match count {
         Some((buf, off)) => {
             // SAFETY: a live D3D12 buffer resource.
             let base = unsafe { buf.GetGPUVirtualAddress() };
             if !base.is_multiple_of(4) {
-                return false;
+                return None;
             }
             match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
                 Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
+                None => (base.checked_add(off)?, 1u32, 0u32),
             }
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
-    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
-    true
+    Some((src_gpu, args_offset, count_gpu, has_count, count_offset))
 }
 
 /// One pass of the clamp: the source, count (or table) and destination
@@ -797,7 +1067,281 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
+    use super::{CHECK_MOST, CHECK_SOURCE, IN_PARTS, SOURCE, make_for, record_clamp_at};
+
+    /// `source` compiled as the host compiles it: its errors, if any.
+    fn compile_errors(source: &str, defines: &[(PCSTR, PCSTR)]) -> Option<String> {
+        compiled(source, defines).err()
+    }
+
+    /// `source` compiled as the host compiles it: the code, or the errors.
+    fn compiled(source: &str, defines: &[(PCSTR, PCSTR)]) -> Result<Vec<u8>, String> {
+        use windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO;
+        let mut macros: Vec<D3D_SHADER_MACRO> = defines
+            .iter()
+            .map(|&(name, definition)| D3D_SHADER_MACRO { Name: name, Definition: definition })
+            .collect();
+        macros.push(D3D_SHADER_MACRO::default());
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: the source, macros and literals live for the call.
+        let res = unsafe {
+            D3DCompile(
+                source.as_ptr().cast(),
+                source.len(),
+                PCSTR::null(),
+                Some(macros.as_ptr()),
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        // SAFETY: the blobs' own bytes.
+        let bytes = |b: &ID3DBlob| unsafe {
+            std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec()
+        };
+        match (res, code) {
+            (Ok(()), Some(code)) => Ok(bytes(&code)),
+            (res, _) => Err(format!(
+                "{res:?}: {}",
+                errors.map(|e| String::from_utf8_lossy(&bytes(&e)).into_owned()).unwrap_or_default()
+            )),
+        }
+    }
+
+    const GUARD_DEFINES: [(PCSTR, PCSTR); 2] = [(s!("GUARD"), s!("1")), (s!("GUARD_INSTANCES"), s!("262144u"))];
+
+    #[test]
+    fn guard_compiles_and_leaves_the_clamp_as_it_was_without_it() {
+        assert_eq!(compile_errors(SOURCE, &GUARD_DEFINES), None);
+        assert_eq!(compile_errors(SOURCE, &[]), None);
+        // Every line of the guard is inside its #ifdef.
+        let mut inside = false;
+        let mut guarded = 0;
+        for line in SOURCE.lines() {
+            match line.trim() {
+                "#ifdef GUARD" => inside = true,
+                "#endif" => inside = false,
+                l if l.contains("GUARD") || l.contains("budget[10]") || l.contains("budget[11]") => {
+                    assert!(inside, "outside the guard: {l}");
+                    guarded += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(guarded, 3);
+        // Without it, the budget's word is the literal one it was.
+        let before = SOURCE
+            .replace("#ifdef GUARD\n#define SPENT 12\n#else\n#define SPENT 0\n#endif\n", "")
+            .replace("#ifdef GUARD\r\n#define SPENT 12\r\n#else\r\n#define SPENT 0\r\n#endif\r\n", "")
+            .replace("budget[SPENT]", "budget[0]");
+        assert!(!before.contains("SPENT"));
+        assert_eq!(compiled(&before, &[]), compiled(SOURCE, &[]), "the clamp's code without the guard changed");
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn guard_clamps_draw_records_on_hardware() {
+        use windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device");
+        let mut macros: Vec<D3D_SHADER_MACRO> =
+            GUARD_DEFINES.iter().map(|&(n, d)| D3D_SHADER_MACRO { Name: n, Definition: d }).collect();
+        macros.push(D3D_SHADER_MACRO::default());
+        let guard = super::make_from(&device, SOURCE, Some(macros.as_ptr())).expect("compile the guard");
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let make = |bytes: u64, fill: u8| -> (ID3D12Resource, *mut u32) {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut buf: Option<ID3D12Resource> = None;
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of a CPU-accessible UAV buffer.
+            unsafe {
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf)
+                    .expect("CreateCommittedResource");
+                let b = buf.unwrap();
+                b.Map(0, None, Some(&mut ptr)).expect("Map");
+                std::ptr::write_bytes(ptr.cast::<u8>(), fill, bytes as usize);
+                (b, ptr.cast::<u32>())
+            }
+        };
+        // Five indexed records (20 bytes), a count of three: all-ones
+        // instances, too many instances, a plain one; the two past the
+        // count are zeroed in the scratch (filled with 0xab before).
+        let (src, src_p) = make(256, 0);
+        let (dst, dst_p) = make(256, 0xab);
+        let (count, count_p) = make(256, 0);
+        let (budget, budget_p) = make(256, 0);
+        let records: [[u32; 5]; 5] = [[6, u32::MAX, 1, 2, 3], [6, 1_000_000, 4, 5, 6], [6, 10, 7, 8, 9], [6, 3, 0, 0, 0], [6, 3, 0, 0, 0]];
+        // SAFETY: within the mapped buffers.
+        unsafe {
+            for (i, r) in records.iter().enumerate() {
+                for (k, w) in r.iter().enumerate() {
+                    *src_p.add(i * 5 + k) = *w;
+                }
+            }
+            *count_p = 3;
+        }
+        // SAFETY: plain D3D12 command queue/list execution and fence sync.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("CreateCommandList");
+            assert!(record_clamp_at(
+                &guard,
+                &list,
+                (&dst, 0),
+                budget.GetGPUVirtualAddress(),
+                (&src, 0),
+                Some((&count, 0)),
+                (1, 20, 5),
+                0xb3ba0e << 8,
+            ));
+            list.Close().expect("Close");
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let event = CreateEventW(None, false, false, None).expect("CreateEventW");
+            queue.Signal(&fence, 1).expect("Signal");
+            fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
+            WaitForSingleObject(event, INFINITE);
+            let _ = CloseHandle(event);
+            let record = |i: usize| std::array::from_fn::<u32, 5, _>(|k| *dst_p.add(i * 5 + k));
+            assert_eq!(record(0), [0, 0, 1, 2, 3], "all-ones instances run empty");
+            assert_eq!(record(1), [6, 262_144, 4, 5, 6], "instances capped");
+            assert_eq!(record(2), [6, 10, 7, 8, 9], "a plain record as it was");
+            assert_eq!(record(3)[..2], [0, 0], "past the count: zeroed");
+            assert_eq!(record(4)[..2], [0, 0], "past the count: zeroed");
+            assert_eq!(*budget_p.add(10), 2, "two records changed");
+            assert_eq!(*budget_p.add(11), 0xb3ba0e, "the program's tag");
+            assert_eq!(*budget_p.add(5), 2);
+            assert_eq!(*budget_p.add(0), 0, "the split dispatches' budget is not charged");
+            assert_eq!(*budget_p.add(12), 6 * 262_144 + 6 * 10, "the guard's own budget is");
+        }
+    }
+
+    /// Records `record` into a list of `device`'s, runs it and waits.
+    fn run_on(device: &ID3D12Device, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+        // SAFETY: plain D3D12 command queue/list execution and fence sync.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("CreateCommandList");
+            record(&list);
+            list.Close().expect("Close");
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let event = CreateEventW(None, false, false, None).expect("CreateEventW");
+            queue.Signal(&fence, 1).expect("Signal");
+            fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
+            WaitForSingleObject(event, INFINITE);
+            let _ = CloseHandle(event);
+        }
+    }
+
+    /// A mapped buffer of `bytes` the card may write, filled with `fill`.
+    fn mapped(device: &ID3D12Device, bytes: u64, fill: u8) -> (ID3D12Resource, *mut u32) {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buf: Option<ID3D12Resource> = None;
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: plain creation and mapping of a CPU-accessible UAV buffer.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf)
+                .expect("CreateCommittedResource");
+            let b = buf.unwrap();
+            b.Map(0, None, Some(&mut ptr)).expect("Map");
+            std::ptr::write_bytes(ptr.cast::<u8>(), fill, bytes as usize);
+            (b, ptr.cast::<u32>())
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn record_check_reads_draw_records_on_hardware() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device");
+        let check = super::make_from(&device, CHECK_SOURCE, None).expect("compile the check");
+        // Four draw records: a plain one, all ones, no instances, many
+        // instances; a count of three leaves the last one out.
+        let (src, src_p) = mapped(&device, 256, 0);
+        let (count, count_p) = mapped(&device, 256, 0);
+        let (ring, ring_p) = mapped(&device, 256, 0);
+        let records: [[u32; 4]; 4] = [[6, 10, 0, 0], [u32::MAX, u32::MAX, 0, 0], [100, 0, 0, 0], [3, 1 << 20, 0, 0]];
+        // SAFETY: within the mapped buffers.
+        unsafe {
+            for (i, r) in records.iter().enumerate() {
+                for (k, w) in r.iter().enumerate() {
+                    *src_p.add(i * 4 + k) = *w;
+                }
+            }
+            *count_p = 3;
+        }
+        // SAFETY: a live buffer.
+        let entry = unsafe { ring.GetGPUVirtualAddress() };
+        run_on(&device, |l| {
+            assert!(super::record_check_at(&check, l, (&src, 0), Some((&count, 0)), (0, 16, 4), 64, entry));
+            assert!(super::record_check_at(&check, l, (&src, 0), None, (0, 16, 4), 64, entry + 32));
+        });
+        // SAFETY: the list has run.
+        let words = |at: usize| unsafe { std::array::from_fn::<u32, 8, _>(|k| *ring_p.add(at + k)) };
+        // vertices, instances, product, count, max, read, all-ones, drawing
+        assert_eq!(words(0), [u32::MAX, u32::MAX, u32::MAX, 3, 4, 3, 1, 2]);
+        assert_eq!(words(8), [u32::MAX, u32::MAX, u32::MAX, u32::MAX, 4, 4, 1, 3]);
+    }
+
+    #[test]
+    fn record_check_shader_compiles_and_reads_at_most_its_bound() {
+        assert_eq!(compile_errors(CHECK_SOURCE, &[]), None);
+        assert!(CHECK_SOURCE.contains(&format!("static const uint MOST = {CHECK_MOST}u;")));
+        assert!(CHECK_SOURCE.contains("n = min(n, MOST);"));
+    }
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {

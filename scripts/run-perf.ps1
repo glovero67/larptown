@@ -53,7 +53,7 @@ Get-ChildItem env: | Where-Object { $_.Name -like 'LARP_*' } | ForEach-Object { 
 
 $settings = [ordered]@{
     # Frame-rate cap the title aims for.
-    LARP_FRAME_RATE        = '60'
+    LARP_FRAME_RATE        = '240'
     # FSR render scale (0.5 = performance, 1.0 = native).
     LARP_UPSCALER_SCALE    = $Scale
     # All shaders in 64-lane waves (measured faster on RDNA 2 at 0.5 and 1.0).
@@ -74,6 +74,39 @@ $settings = [ordered]@{
     LARP_HOIST_PROGRAMS    = '39f0e9aeb156a61c'
     # This compute shader runs faster translated than as its stock replacement on RDNA 2.
     LARP_NATIVE_SHADERS    = '191ecaed66eea3b1'
+    # Lists go to the card from a thread of their own; hidden waits of a frame in order of length.
+    LARP_SUBMIT_AHEAD      = '1'
+    LARP_PHASE_ORDER       = 'longest'
+    # Heaps made ahead and kept; 1 GB of the card left free; heaps not let go under a late read.
+    LARP_HEAP_KEEP         = '1'
+    LARP_CARD_SLACK_MB     = '1024'
+    LARP_HEAP_HOLD         = '1'
+    LARP_TEXHEAP_HOLD      = '1'
+    # Less card memory.
+    LARP_ALIAS_SHARE       = '1'
+    LARP_PACK_COPIES       = '1'
+    LARP_CARD_HEAP_MB      = '64'
+    LARP_TEXHEAP_BLOCK_MB  = '32'
+    # Fewer hitches while the world streams in.
+    LARP_MAPPED_PLACED     = '1'
+    LARP_TEX_AHEAD         = '1'
+    LARP_UPLOAD_ARENA_AHEAD       = '1'
+    LARP_TEXTURE_ALLOC_INFO_CACHE = '1'
+    LARP_TEXHEAP_FAST_SEARCH      = '1'
+    LARP_ASYNC_RESIDENT    = '1'
+    LARP_DS_DIRECT_READ    = '1'
+    LARP_MIP0_ONCE         = '1'
+    LARP_TEXEV_FILTER      = '1'
+    LARP_FEED_BACKOFF      = '1'
+    # Guards.
+    LARP_PAGER_SLOT_GUARD  = '1'
+    LARP_DESCRIPTOR_PARK   = '1'
+    LARP_RETIRE_RELEASED   = '1'
+    LARP_HEAP_NONUNIFORM   = 'on'
+    # Shader translation choices measured on RDNA 2.
+    LARP_UMIN_SKIP         = '1'
+    LARP_NATIVE_TL         = '1'
+    LARP_F16_NATIVE_PROGRAMS = '71883e40620a567a,3d002bca51069e01,f753697c1c03772b,191ecaed66eea3b1,659fe9cae59dbd88,4a399c417a239bc8,59b1ba494f18c894,d9fcb8a4425fc59b'
 }
 if ($FsrPath) { $settings['LARP_FSR_PATH'] = $FsrPath }
 foreach ($k in $settings.Keys) { Set-Item "env:$k" $settings[$k]; "$k=$($settings[$k])" }

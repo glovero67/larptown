@@ -11,8 +11,14 @@
 //! with it, and the stage goes on after it: zones end in the order they
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
+//!
+//! With slow frames on (`LARP_SLOW_FRAMES`, `crate::slowframe`) the same
+//! stages are also timed for the `slow frame:` line, in any build: the time
+//! from one stage's [`to`] to the next per stage, each submission's whole
+//! time, and every [`host`] call. Off, each hook is one load of a `OnceLock`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
@@ -42,6 +48,8 @@ pub(crate) enum Place {
     PiecesSend,
     TextureSend,
     SmallSend,
+    /// `crate::sparse::send`: tile mappings of reserved buffers.
+    Sparse,
     CardBefore,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
@@ -87,6 +95,26 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// With slow frames on (`crate::slowframe`): the stage of the
+    /// submission this thread is in, when it began, and when the
+    /// submission began.
+    static TIMED: Cell<Option<Timed>> = const { Cell::new(None) };
+}
+
+type Timed = (usize, Instant, Instant);
+
+/// The stage this thread's submission is in ends now, for the slow frames'
+/// sums; `next` (if any) begins. Nothing outside a submission.
+fn stage_ends(next: Option<Place>) -> Option<Timed> {
+    TIMED.with(|t| {
+        let (place, at, began) = t.get()?;
+        let now = Instant::now();
+        crate::slowframe::stage(place, now.saturating_duration_since(at));
+        if let Some(next) = next {
+            t.set(Some((next as usize, now, began)));
+        }
+        Some((place, now, began))
+    })
 }
 
 fn of(place: Place) -> Zone {
@@ -108,6 +136,7 @@ fn of(place: Place) -> Zone {
         Place::PiecesSend => at!("submit: pieces_send"),
         Place::TextureSend => at!("submit: texture_send"),
         Place::SmallSend => at!("submit: small_send"),
+        Place::Sparse => at!("submit: sparse tile mappings"),
         Place::CardBefore => at!("submit: card_before"),
         Place::Execute => at!("submit: execute and signal"),
         Place::After => at!("submit: after the send"),
@@ -129,30 +158,43 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// A submission timed for the slow frames: the timing of the one it is
+    /// inside (if any), back when it ends.
+    timed: Option<Option<Timed>>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed: None };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed: None }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let timed = crate::slowframe::on().then(|| {
+        let now = Instant::now();
+        TIMED.with(|t| t.replace(Some((Place::Lock as usize, now, now))))
+    });
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if let Some(outer) = self.timed.take() {
+            if let Some((_, now, began)) = stage_ends(None) {
+                crate::slowframe::submitted(now.saturating_duration_since(began));
+            }
+            TIMED.with(|t| t.set(outer));
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -165,8 +207,17 @@ impl Drop for Opened {
     }
 }
 
+/// With slow frames on: whether this thread is inside a submission
+/// (`Host::submit`). False whenever slow frames are off.
+pub(crate) fn submitting() -> bool {
+    TIMED.with(|t| t.get().is_some())
+}
+
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if crate::slowframe::on() {
+        stage_ends(Some(place));
+    }
     if !larp_tracy::ON {
         return;
     }
@@ -191,5 +242,11 @@ pub(crate) fn within(kind: Kind) -> Zone {
 /// `f`, a host call of the layer's own ([`Kind::Host`]).
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
-    f()
+    if !crate::slowframe::on() {
+        return f();
+    }
+    let at = Instant::now();
+    let r = f();
+    crate::slowframe::host_call(at.elapsed());
+    r
 }

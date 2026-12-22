@@ -1050,6 +1050,14 @@ pub(crate) fn report() {
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
+    if crate::barriers::twin_fast() {
+        let [fused, kept] = [0, 1].map(|i| crate::resource::TWIN_FAST[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        tracing::info!(
+            "depth twins (LARP_TWIN_FAST), per frame over {frames:.0} frames: {fused:.2} depth-plane passes left the \
+             texture in DEPTH_STENCIL_WRITE for the title's next barrier (a whole-texture layout change to COMMON \
+             avoided each), {kept:.2} took it back to COMMON as before (the fold not shown equal)"
+        );
+    }
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \

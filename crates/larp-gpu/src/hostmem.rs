@@ -380,6 +380,7 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
+    vram_line();
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
@@ -392,6 +393,64 @@ pub(crate) fn second() {
     }
     WRITTEN.store(now, Ordering::Relaxed);
     line(groups, passed);
+}
+
+/// `LARP_VRAM_LINE_S=<n>` (off by default): every `n` seconds (1 to 600)
+/// a short info line of the card's memory to compare runs by: the system's
+/// use and budget, the layer's target, the layer's pools on the card, and
+/// the free space stranded in the layer's heaps there (the heaps of placed
+/// buffers on the card, the streamed textures' heaps), with what
+/// `LARP_HEAP_TRIM` released. Atomics, the budget's last figures and a pass
+/// over the streamed textures' pools: no system call, no per-draw cost.
+fn vram_line() {
+    static EVERY_S: OnceLock<u64> = OnceLock::new();
+    static AT: AtomicU64 = AtomicU64::new(0);
+    let every = *EVERY_S.get_or_init(|| {
+        std::env::var("LARP_VRAM_LINE_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |s| s.min(600))
+    });
+    if every == 0 {
+        return;
+    }
+    let start = *START.get_or_init(Instant::now);
+    let secs = start.elapsed().as_secs();
+    let last = AT.load(Ordering::Relaxed);
+    if last != 0 && secs < last + every {
+        return;
+    }
+    AT.store(secs.max(1), Ordering::Relaxed);
+    let mb = |b: u64| b >> 20;
+    let a = now();
+    let pools =
+        a.largest(Place::Card).iter().take(8).map(|&(p, b)| format!("{} {}", p.name(), mb(b))).collect::<Vec<_>>().join(", ");
+    let [card_heaps, card_bytes, card_free, trimmed] = crate::heaps::card_heaps();
+    let [blocks, pooled, _] = crate::texheap::blocks().unwrap_or_default();
+    let figures = crate::cardmem::last_figures().map_or_else(
+        || "no budget figures".to_owned(),
+        |f| {
+            format!(
+                "used {} of budget {} (target {}, {} by {})",
+                mb(f.used),
+                mb(f.budget),
+                mb(f.target()),
+                if f.used > f.target() { "over" } else { "under" },
+                mb(f.used.abs_diff(f.target()))
+            )
+        },
+    );
+    tracing::info!(
+        "vram MB: {figures}; larp on the card {} (no pool {}); pools: {pools}; free in larp's card heaps {} (buffer heaps: \
+         {card_heaps} of {} MB, {} free of {}; streamed: {blocks} heaps, {} free of {}); trim: {trimmed} buffer heaps \
+         released, {} streamed-pool trims",
+        mb(a.total(Place::Card)),
+        crate::cardmem::last_figures().map_or(0, |f| mb(f.used.saturating_sub(a.total(Place::Card)))),
+        mb(a.free[Place::Card as usize]),
+        mb(if card_heaps > 0 { card_bytes / card_heaps } else { 0 }),
+        mb(card_free),
+        mb(card_bytes),
+        mb(a.streamed_free),
+        mb(pooled),
+        crate::texheap::trims(),
+    );
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under

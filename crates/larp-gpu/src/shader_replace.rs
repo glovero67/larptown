@@ -200,6 +200,7 @@ pub(crate) fn identity() -> [u8; 32] {
         hash.update(hash_name.as_bytes());
         hash.update(&[0]);
     }
+    hash.update(&[u8::from(native_tiled_lighting())]);
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -214,6 +215,17 @@ pub(crate) fn identity() -> [u8; 32] {
         }
     }
     *hash.finalize().as_bytes()
+}
+
+/// The tiled-lighting pixel programs (TL_PS_PBR_MATERIAL_TRANSLUCENCY,
+/// _STANDARD, _TERRAIN_GLINTS) whose replacements are used only with
+/// `LARP_NATIVE_TL=1`; otherwise `read` leaves them to the translation, as
+/// for a hash in `LARP_NATIVE_SHADERS`.
+const TILED_LIGHTING: [&str; 3] = ["a9a0b814cd938ec0", "1cd9bc634417a981", "60aa3af524b8e3d4"];
+
+/// `LARP_NATIVE_TL=1`: use the tiled-lighting replacements ([`TILED_LIGHTING`]).
+fn native_tiled_lighting() -> bool {
+    std::env::var("LARP_NATIVE_TL").is_ok_and(|v| v.trim() == "1")
 }
 
 /// The folder's path and its files and those of its variant folders
@@ -449,7 +461,10 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     // Profiles can keep the translated game shaders for replacements that
     // are incompatible with their host descriptor layout.
     let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
-    let native: std::collections::HashSet<_> = native.split_ascii_whitespace().collect();
+    let mut native: std::collections::HashSet<_> = native.split_ascii_whitespace().collect();
+    if !native_tiled_lighting() {
+        native.extend(TILED_LIGHTING);
+    }
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
@@ -1074,7 +1089,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
-    let with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1087,6 +1102,21 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    // Translated pure-table shaders decode raw-view shifts from `t252` bits
+    // 28..29 and omit `SLOT_SHIFTS` (`t253`) from `root_srvs`. Replacement
+    // HLSL shaders receive stripped `t252` words and still read `t253`, which
+    // the host always keeps populated.
+    if !with.root_srvs.contains(&SLOT_SHIFTS)
+        && file.bindings.iter().any(|b| {
+            b.kind == 4
+                && !b.structure
+                && b.space == ROOT_CBV_SPACE
+                && b.lower <= u32::from(SLOT_SHIFTS)
+                && u32::from(SLOT_SHIFTS) <= b.upper
+        })
+    {
+        with.root_srvs.push(SLOT_SHIFTS);
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -1257,10 +1287,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 });
     }
     for &(words, compare) in &f.samplers {
-        let mut s = StaticSampler::from_words(words);
-        if compare {
-            s.filter |= 0x80;
-        }
+        let s = StaticSampler::from_words_for(words, compare);
         host.samplers.push(words);
         host.static_samplers.push(s);
     }

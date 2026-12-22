@@ -839,11 +839,27 @@ pub fn XAsyncBegin(
     _identity_name: *const u8,
     provider: Option<Provider>,
 ) -> HRESULT {
-    let Some(provider) = provider else {
-        return E_INVALIDARG;
+    let call = match register_call(block, context, identity, provider) {
+        Ok(call) => call,
+        Err(hr) => return hr,
     };
+    // A failed begin fails the call, so the completion routine still runs.
+    let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
+    if hr < 0 {
+        XAsyncComplete(block, hr, 0);
+    }
+    S_OK
+}
+
+fn register_call(
+    block: *mut AsyncBlock,
+    context: *mut c_void,
+    identity: *const c_void,
+    provider: Option<Provider>,
+) -> Result<Arc<Call>, HRESULT> {
+    let provider = provider.ok_or(E_INVALIDARG)?;
     if block.is_null() {
-        return E_INVALIDARG;
+        return Err(E_INVALIDARG);
     }
     let call = Arc::new(Call {
         provider,
@@ -855,19 +871,100 @@ pub fn XAsyncBegin(
     {
         let mut calls = lock(&CALLS);
         if calls.contains_key(&(block as usize)) {
-            return E_INVALIDARG;
+            return Err(E_INVALIDARG);
         }
         let (status, size) = words(block);
         status.store(E_PENDING as u32 as usize, Ordering::Release);
         size.store(0, Ordering::Release);
         calls.insert(block as usize, call.clone());
     }
-    // A failed begin fails the call, so the completion routine still runs.
-    let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
-    if hr < 0 {
-        XAsyncComplete(block, hr, 0);
+    Ok(call)
+}
+
+/// Registers a call another thread finishes: returns "was it cancelled" and
+/// "finish with this status". The status is published on the calling worker,
+/// but a completion routine runs on a separate dispatch thread, never on the
+/// worker (it may wait for the worker's next job). Dropping the finisher
+/// unused ends the call with `E_ABORT`.
+pub(super) fn begin_deferred(
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+) -> Result<
+    (
+        impl FnOnce() -> bool + Send + 'static,
+        impl FnOnce(HRESULT) + Send + 'static,
+    ),
+    HRESULT,
+> {
+    extern "system" fn provider(_: u32, _: *const ProviderData) -> HRESULT {
+        S_OK
     }
-    S_OK
+    if block.is_null() {
+        return Err(E_INVALIDARG);
+    }
+    // SAFETY: the caller supplies a live block until registration succeeds.
+    let sender = if unsafe { (*block).callback.is_some() } {
+        Some(reserve_dispatch()?)
+    } else {
+        None
+    };
+    let call = register_call(block, std::ptr::null_mut(), identity, Some(provider))?;
+    // Cancellation can release the block; never look up a later call at this address.
+    let original = call.clone();
+    let is_cancelled = move || lock(&original.state).completing;
+    let mut pending = Deferred {
+        call,
+        address: block as usize,
+        sender,
+        result: E_ABORT,
+    };
+    let complete = move |hr| {
+        if hr != E_PENDING {
+            pending.result = hr;
+        }
+        drop(pending);
+    };
+    Ok((is_cancelled, complete))
+}
+
+type DispatchSender = std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>;
+
+fn reserve_dispatch() -> Result<DispatchSender, HRESULT> {
+    const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+    static DISPATCH: Mutex<Option<DispatchSender>> = Mutex::new(None);
+    let mut sender = lock(&DISPATCH);
+    if let Some(tx) = sender.as_ref() {
+        return Ok(tx.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+    std::thread::Builder::new()
+        .spawn(move || {
+            larp_tracy::thread_name("xasync: completion dispatch");
+            super::placement::title_thread();
+            while let Ok(dispatch) = rx.recv() {
+                dispatch();
+            }
+        })
+        .map_err(|_| E_OUTOFMEMORY)?;
+    *sender = Some(tx.clone());
+    Ok(tx)
+}
+
+// Dropping an unprocessed job must also release any status waiters.
+struct Deferred {
+    call: Arc<Call>,
+    address: usize,
+    sender: Option<DispatchSender>,
+    result: HRESULT,
+}
+
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        let dispatch = publish_call(self.call.clone(), self.address as *mut AsyncBlock, self.result, 0);
+        if let (Some(tx), Some(dispatch)) = (&self.sender, dispatch) {
+            let _ = tx.send(Box::new(dispatch));
+        }
+    }
 }
 
 /// Queues the provider's `DoWork` on the block's work port.
@@ -919,6 +1016,18 @@ fn complete_with_context(
 }
 
 fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
+    if let Some(dispatch) = publish_call(call, block, result, required_size) {
+        dispatch();
+    }
+}
+
+/// Publishes the status; the returned step runs the completion routine.
+fn publish_call(
+    call: Arc<Call>,
+    block: *mut AsyncBlock,
+    result: HRESULT,
+    required_size: usize,
+) -> Option<impl FnOnce() + Send + 'static> {
     extern "system" fn complete(block: *mut c_void, _canceled: bool) {
         let block = block.cast::<AsyncBlock>();
         // SAFETY: read before the status was published; see below.
@@ -927,12 +1036,12 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         }
     }
     if result == E_PENDING {
-        return;
+        return None;
     }
     {
         let mut state = lock(&call.state);
         if state.completing {
-            return;
+            return None;
         }
         state.completing = true;
     }
@@ -970,13 +1079,13 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         state.done = true;
         call.finished.notify_all();
     }
-    if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
-        match queue(handle) {
-            Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
-            _ => task.run(true),
-        }
-    }
+    routine?;
+    let task = Task::new(block.cast(), complete);
+    let handle = handle as usize;
+    Some(move || match queue(handle as *const Queue) {
+        Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
+        _ => task.run(true),
+    })
 }
 
 pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {

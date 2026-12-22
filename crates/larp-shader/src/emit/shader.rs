@@ -3,6 +3,7 @@
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
 use super::bitcode::{Attr, Md, Module, Ty, V};
+pub(crate) mod nonuniform;
 use super::container::{self, Binding, Psv, SigElement};
 
 #[cfg(test)]
@@ -231,6 +232,8 @@ pub(crate) mod flags {
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    /// Native 16-bit types (`half` / `i16`, SM 6.2+).
+    pub const NATIVE_16BIT_OPS: u64 = 1 << 23 | 1 << 5;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -252,6 +255,7 @@ pub(crate) struct Types {
     pub bind: Ty,
     pub cbuf_ret: Ty,
     pub res_ret: Ty,
+    pub res_ret_i32: Ty,
 }
 
 /// What a mesh shader declares beyond its thread-group size.
@@ -391,6 +395,7 @@ impl Shader {
         let bind = m.named_struct("dx.types.ResBind", vec![i32, i32, i32, i8]);
         let cbuf_ret = m.named_struct("dx.types.CBufRet.i32", vec![i32, i32, i32, i32]);
         let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32, f32, f32, f32, i32]);
+        let res_ret_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32, i32, i32, i32, i32]);
         let main_ty = m.func_ty(void, vec![]);
         m.ptr(main_ty);
         let main = m.function("main", main_ty, None, true);
@@ -407,6 +412,7 @@ impl Shader {
                 bind,
                 cbuf_ret,
                 res_ret,
+                res_ret_i32,
             },
             pixel,
             inputs: Vec::new(),
@@ -479,6 +485,47 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        self.op_inner(block, name, attr, ret, opcode, args, true)
+    }
+
+    /// Calls `dx.op.rawBufferLoad.i32` (opcode 139) returning
+    /// `%dx.types.ResRet.i32`. When `proven_in_bounds` is true, the caller has
+    /// statically proved `byte_offset <= 0x7fff_ffc0`, so the Blackwell
+    /// `UMin(0x7fff_ffc0)` clamp is safely omitted.
+    pub fn raw_buffer_load_i32(
+        &mut self,
+        block: usize,
+        handle: V,
+        byte_offset: V,
+        mask: u8,
+        align: u32,
+        proven_in_bounds: bool,
+    ) -> V {
+        let iu = self.m.undef(self.t.i32);
+        let m = self.m.i8(mask);
+        let a = self.m.i32(align);
+        let ret = self.t.res_ret_i32;
+        self.op_inner(
+            block,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            ret,
+            139,
+            &[handle, byte_offset, iu, m, a],
+            !proven_in_bounds,
+        )
+    }
+
+    fn op_inner(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+        clamp: bool,
+    ) -> V {
         #[cfg(test)]
         record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
@@ -492,13 +539,25 @@ impl Shader {
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
+        // Only raw buffer opcodes (139/140, cap 0x7fff_ffc0) may omit the
+        // clamp when statically proven in bounds; typed ops (68/69, cap
+        // 0x07ff_ffff) and atomics (78/79) always stay clamped.
+        let clamp = clamp || !matches!(opcode, 139 | 140);
+        // But none of the six through a view from the descriptor heap on native
+        // Windows AMD with `LARP_UMIN_SKIP=1` (`skip_heap_umin_clamp_enabled`,
+        // upstream #5509): the view's record count bounds the access there.
+        // Root views have no such bound and keep the clamp.
+        let clamp = clamp
+            && !(matches!(opcode, 139 | 140 | 68 | 69 | 79 | 78)
+                && super::skip_heap_umin_clamp_enabled()
+                && args.first().is_some_and(|&h| self.m.is_heap_handle(h)));
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
         let args = match opcode {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
             // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 => {
+            139 | 140 | 68 | 69 | 79 | 78 if clamp => {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
@@ -731,6 +790,7 @@ impl Shader {
         props: (u32, u32),
         first_lane: bool,
     ) -> V {
+        let nonuniform = nonuniform::for_index(index, nonuniform);
         // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636): table-backed
         // descriptor indices come from `rawBufferLoad` (VGPR). Scalarizing a
         // non-constant, uniform pixel-shader index ahead of the clamp keeps the
@@ -864,6 +924,7 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::NATIVE_16BIT_OPS, used.native_16bit),
             ] {
                 if !used {
                     self.flags &= !flag;
@@ -1191,7 +1252,7 @@ impl Shader {
             self.m.unify_pixel_discards();
         }
         self.m.single_latches();
-        let bitcode = self.m.write();
+        let bitcode = self.m.write_with_16bit(self.flags & flags::NATIVE_16BIT_OPS != 0);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
@@ -1222,6 +1283,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_16BIT_OPS != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
@@ -1476,6 +1540,121 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn skip_heap_umin_clamp_predicate_is_windows_amd_with_the_switch_only() {
+        for switch in [false, true] {
+            for (is_amd, on_wine, windows_amd) in [
+                (true, false, true),
+                (true, true, false),
+                (false, false, false),
+                (false, true, false),
+            ] {
+                assert_eq!(
+                    crate::emit::skip_heap_umin_clamp_for(switch, is_amd, on_wine),
+                    switch && windows_amd,
+                    "switch={switch} is_amd={is_amd} on_wine={on_wine}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn is_heap_handle_distinguishes_heap_from_root_bindings() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let heap_h = s.heap_handle(b, zero, false, false, (11, 0));
+        let root_srv = s.root_srv_handle(0);
+        let root_uav = s.root_uav_handle(1);
+        let root_cbv = s.root_cbv_handle(2);
+        assert!(s.m.is_heap_handle(heap_h));
+        assert!(!s.m.is_heap_handle(root_srv));
+        assert!(!s.m.is_heap_handle(root_uav));
+        assert!(!s.m.is_heap_handle(root_cbv));
+        assert!(!s.m.is_heap_handle(zero));
+    }
+
+    /// Raw loads and stores and both atomics through a heap view drop their offset clamp on
+    /// native Windows AMD with `LARP_UMIN_SKIP=1` only; through a root view they keep it
+    /// everywhere, and every other case is byte for byte the program before.
+    #[test]
+    fn skip_heap_umin_clamp_skips_heap_views_and_keeps_root_views() {
+        struct Reset {
+            amd: Option<bool>,
+            wine: Option<bool>,
+            switch: Option<bool>,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::emit::lower::TEST_HOST_AMD.set(self.amd);
+                crate::emit::TEST_ON_WINE.set(self.wine);
+                crate::emit::lower::TEST_UMIN_SKIP.set(self.switch);
+            }
+        }
+
+        // (the DXIL, and the offset clamps: `binary.i32` after the handle is made, so the heap
+        // index's own clamp, which another test's view limit may turn on, is not counted)
+        let build_case = |switch: bool, is_amd: bool, on_wine: bool, use_heap: bool| -> (Vec<u8>, usize) {
+            let _g = Reset {
+                amd: crate::emit::lower::TEST_HOST_AMD.replace(Some(is_amd)),
+                wine: crate::emit::TEST_ON_WINE.replace(Some(on_wine)),
+                switch: crate::emit::lower::TEST_UMIN_SKIP.replace(Some(switch)),
+            };
+            let (dxil, ops) = recording(|| {
+                let mut s = Shader::new(false);
+                s.threads = Some([64, 1, 1]);
+                let b = s.entry;
+                let zero = s.m.i32(0);
+                let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+                let h = if use_heap {
+                    s.heap_handle(b, zero, false, false, (11 | 0x1000, 0))
+                } else {
+                    s.root_uav_handle(0)
+                };
+                let u = s.m.undef(s.t.i32);
+                let m1 = s.m.i8(1);
+                let al4 = s.m.i32(4);
+                let ld = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, tid, u, m1, al4]);
+                let v0 = s.m.extract(b, ld, 0);
+                let void = s.t.void;
+                let i32t = s.t.i32;
+                let u_f32 = s.m.undef(s.t.f32);
+                s.op(b, "rawBufferStore.f32", Attr::NoUnwind, void, 140, &[h, tid, u, v0, u_f32, u_f32, u_f32, m1, al4]);
+                s.op(b, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, tid, u, u, zero]);
+                s.op(b, "atomicCompareExchange.i32", Attr::NoUnwind, i32t, 79, &[h, tid, u, u, zero, zero]);
+                s.m.terminate(b, Term::Ret);
+                s.finish()
+            });
+            let made = ops.iter().rposition(|o| o == "annotateHandle").expect("a handle");
+            (dxil, ops[made..].iter().filter(|o| o.as_str() == "binary.i32").count())
+        };
+
+        // Heap views: only native Windows AMD with the switch leaves the four clamps out.
+        let (heap_skip, clamps_skip) = build_case(true, true, false, true);
+        let (heap_off, clamps_off) = build_case(false, true, false, true);
+        let (heap_wine, clamps_wine) = build_case(true, true, true, true);
+        let (heap_nv, clamps_nv) = build_case(true, false, false, true);
+        assert_eq!(clamps_skip, 0, "Windows AMD with LARP_UMIN_SKIP=1 keeps no heap offset clamp");
+        assert_eq!((clamps_off, clamps_wine, clamps_nv), (4, 4, 4));
+        assert_eq!(heap_off, heap_nv, "switch off: the program before");
+        assert_eq!(heap_wine, heap_nv, "AMD under Wine: the program before");
+        assert!(heap_skip.len() < heap_nv.len());
+
+        // Root views: all four clamps on every host, with or without the switch.
+        let (root_skip, rclamps_skip) = build_case(true, true, false, false);
+        let (root_nv, rclamps_nv) = build_case(false, false, false, false);
+        assert_eq!((rclamps_skip, rclamps_nv), (4, 4));
+        assert_eq!(root_skip, root_nv);
+
+        #[cfg(windows)]
+        if let Some(path) = crate::emit::validator::Validator::default_path()
+            && let Ok(mut val) = crate::emit::validator::Validator::load(Some(&path))
+        {
+            let mut copy = heap_skip.clone();
+            val.validate(&mut copy).expect("dxil.dll rejected the heap program without offset clamps");
+        }
     }
 }
 

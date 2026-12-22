@@ -51,8 +51,10 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 29] = [
+const RUNTIME_ONLY: [&str; 80] = [
     "LARP_PRELOAD",
+    "LARP_TWIN_FAST",
+    "LARP_FOLD_LISTS",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
@@ -81,6 +83,67 @@ const RUNTIME_ONLY: [&str; 29] = [
     "LARP_TAKEN_DIRECT",
     "LARP_KEEP_SR_LAYOUT",
     "LARP_SCOPED_COPY_BARRIER",
+    "LARP_COMPUTE_QUEUE",
+    "LARP_HEAP_KEEP",
+    "LARP_CARD_SLACK_MB",
+    "LARP_TEX_AHEAD",
+    "LARP_TEX_THREADS",
+    "LARP_TEX_REUSE_MB",
+    "LARP_SHARED_PLACED",
+    "LARP_MAPPED_PLACED",
+    "LARP_HEAP_HOLD",
+    "LARP_TEXHEAP_AHEAD",
+    "LARP_TEXHEAP_HOLD",
+    "LARP_TEXHEAP_BLOCK_MB",
+    "LARP_CARD_HEAP_MB",
+    "LARP_HEAP_TRIM",
+    "LARP_VRAM_LINE_S",
+    "LARP_COPY_WAIT_CPU_US",
+    "LARP_CARD_CLOCK",
+    "LARP_ARGS_CHECK",
+    "LARP_ARGS_CHECK_INST",
+    "LARP_ARGS_CHECK_PRIMS",
+    "LARP_DRAW_CLAMP",
+    "LARP_DRAW_CLAMP_INST",
+    // Copy-list submission strategy only; it changes no pipeline description or translation.
+    "LARP_COPY_ENHANCED_BARRIER",
+    // Audio and title-sleep timing (larp-hle); no pipeline follows from them.
+    "LARP_APU_ASYNC",
+    "LARP_APU_SKIP_DECODE",
+    "LARP_SLEEP_PRECISE",
+    "LARP_SLEEP_SCALE_PCT",
+    // PLAN-B2 recorder switches (draw notes, bind census, table lists); no pipeline follows from them.
+    "LARP_DRED_LAZY",
+    "LARP_BIND_STANDS",
+    "LARP_LIST_REFILL_FAST",
+    "LARP_LIST_CONST_REUSE",
+    "LARP_INDIRECT_PLAN",
+    "LARP_BORROW_COPIES",
+    "LARP_PIPELINE_NOTE_FAST",
+    // Busy-spin probes (`crate::spin`); time only.
+    "LARP_BIND_SPIN_NS",
+    "LARP_TITLE_SPIN_NS",
+    "LARP_SUBMIT_SPIN_NS",
+    // The title's render-phase tasks, timed and taken longest first (`apps/larp` `phases.rs`); CPU scheduling only.
+    "LARP_PHASE_TIMES",
+    "LARP_PHASE_ORDER",
+    // Which thread prepares and sends the title's submissions (`crate::submitahead`); no pipeline follows from it.
+    "LARP_SUBMIT_AHEAD",
+    // Streaming reads and detiling (`larp-hle` dstorage, `crate::mips`); CPU work only.
+    "LARP_DS_DIRECT_READ",
+    "LARP_MIP0_ONCE",
+    // Locking of the texture registry (`crate::texevents`); CPU work only.
+    "LARP_TEXEV_FILTER",
+    // Reuse of streamed-memory slots (`crate::pager`); no pipeline follows from it.
+    "LARP_PAGER_SLOT_GUARD",
+    // Who makes the texture events' upload arenas and when (`crate::texevents`); CPU work only.
+    "LARP_UPLOAD_ARENA_SHARED",
+    "LARP_UPLOAD_ARENA_AHEAD",
+    // What the streamed textures' allocator asks the device and how it searches a heap (`crate::texheap`); CPU work only.
+    "LARP_TEXTURE_ALLOC_INFO_CACHE",
+    "LARP_TEXHEAP_FAST_SEARCH",
+    // Which thread waits for a new texture's residency (`crate::asyncres`); no pipeline follows from it.
+    "LARP_ASYNC_RESIDENT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -494,7 +557,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// (`view_title_limit`), whether the host runs waves of 32
 /// (`host_uses_wave32`), the host's float lowering mode
 /// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
-/// every switch a translation reads
+/// whether views from the descriptor heap leave out their offset clamp
+/// (`skip_heap_umin_clamp_enabled`), every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
 /// whatever their prefix, so none is left to [`blob_env`]; the sources, that
@@ -502,12 +566,15 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
-    translation_settings_for(larp_shader::emit::host_float_bits())
+    translation_settings_for(
+        larp_shader::emit::host_float_bits(),
+        larp_shader::emit::skip_heap_umin_clamp_enabled(),
+    )
 }
 
-/// [`translation_settings`], with the host's float bits given so a test can
-/// prove they change the identity.
-fn translation_settings_for(float_bits: u32) -> [u8; 32] {
+/// [`translation_settings`], with the host's float bits and whether heap views
+/// leave out their offset clamp given, so a test can prove they change the identity.
+fn translation_settings_for(float_bits: u32, skip_heap_umin: bool) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -520,6 +587,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    hash.update(&[u8::from(skip_heap_umin)]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
@@ -636,9 +704,11 @@ mod tests {
     fn a_host_float_mode_changes_the_translation_identity() {
         // `shader_cache::build` hashes the same bits; a warm entry made under
         // one mode must not be reused under another.
-        assert_ne!(translation_settings_for(0), translation_settings_for(1));
-        assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
-        assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+        assert_ne!(translation_settings_for(0, false), translation_settings_for(1, false));
+        assert_ne!(translation_settings_for(1, false), translation_settings_for(0b111, false));
+        assert_eq!(translation_settings_for(0b101, false), translation_settings_for(0b101, false));
+        // Nor one made with heap views' offset clamps left out (`LARP_UMIN_SKIP`) under the other.
+        assert_ne!(translation_settings_for(0, false), translation_settings_for(0, true));
     }
 
     #[test]
@@ -704,6 +774,8 @@ mod tests {
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
+            "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXHEAP_FAST_SEARCH", "LARP_ASYNC_RESIDENT",
+            "LARP_UPLOAD_ARENA_SHARED", "LARP_UPLOAD_ARENA_AHEAD",
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
