@@ -2,3 +2,6 @@
 **/*.rs.bk
 # The game folder a launch asked for (a local path).
 larptown.ini
+larptown-launcher.json
+larptown.log
+larptown.log.out

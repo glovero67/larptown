@@ -20,15 +20,17 @@ What you need
 
 How to start
   1. Unpack the zip into a folder of its own (not inside the game folder).
-  2. Double-click get-fsr.bat once. It fetches AMD's FidelityFX runtime from
-     AMD's public SDK repository, checks each file's SHA-256 and puts it in
-     .\fsr. FSR is not part of this package and stays under AMD's licence.
-  3. Start the game with a double-click on one of these:
-       run-series-s.bat   cards with 8 to 12 GB of memory
-       run.bat            cards with 16 GB or more
-     The first start asks for the folder that holds game_scarlett_master.exe
-     and keeps it in larptown.ini beside run.bat (delete that file to be asked
-     again).
+  2. Double-click larptown.bat. The launcher opens:
+       Game folder...   the folder that holds game_scarlett_master.exe
+       Get FSR          press it once. It fetches AMD's FidelityFX runtime
+                        from AMD's public SDK repository and checks each
+                        file's SHA-256. FSR is not part of this package and
+                        stays under AMD's licence.
+       Console          Series S for cards with 8 to 12 GB of memory,
+                        Series X for 16 GB or more
+       Resolution, Render scale    lower them for more speed (Series X only)
+       PLAY
+  Without the launcher: get-fsr.bat once, then run-series-s.bat or run.bat.
   The first start rebuilds the pipeline cache once and takes longer.
 
   run.bat passes its arguments on, for example:
@@ -44,6 +46,7 @@ What is in the package
                        (NuGet package Microsoft.Direct3D.D3D12 @AGILITY@,
                        redistributed under Microsoft's licence, see
                        D3D12\LICENSE.txt)
+  larptown.bat         opens the launcher (launcher.ps1)
   run.bat              starts run-perf.ps1 (Series X mode)
   run-series-s.bat     the same in Series S mode
   get-fsr.bat          starts get-fsr.ps1

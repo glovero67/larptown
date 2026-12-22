@@ -84,7 +84,7 @@ jobs:
             "Microsoft Direct3D 12 Agility SDK $env:AGILITY_VERSION. Licence: https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/$env:AGILITY_VERSION/License" | Set-Content "$stage\D3D12\LICENSE.txt" -Encoding ascii
           }
 
-          Copy-Item scripts\run-perf.ps1, scripts\release\run.bat, scripts\release\run-series-s.bat, scripts\release\get-fsr.bat, scripts\release\get-fsr.ps1, LICENSE $stage
+          Copy-Item scripts\run-perf.ps1, scripts\release\run.bat, scripts\release\run-series-s.bat, scripts\release\larptown.bat, scripts\release\launcher.ps1, scripts\release\get-fsr.bat, scripts\release\get-fsr.ps1, LICENSE $stage
           $readme = (Get-Content scripts\release\README-release.txt -Raw).
             Replace('@TAG@', $env:RELEASE_TAG).
             Replace('@AGILITY@', $env:AGILITY_VERSION).

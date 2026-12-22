@@ -9,7 +9,12 @@ param(
     [string]$Larp = '',
     [string]$Scale = '0.5',
     [string]$FsrPath = '',
-    [string]$Console = 'series-x'
+    [string]$Console = 'series-x',
+    [string]$Display = '',
+    [string]$Resolution = '',
+    [string]$LogFile = '',
+    [switch]$SkipIntro,
+    [switch]$Perf
 )
 if (-not $Larp) {
     $Larp = Join-Path $PSScriptRoot 'larp.exe'
@@ -109,7 +114,16 @@ $settings = [ordered]@{
     LARP_F16_NATIVE_PROGRAMS = '71883e40620a567a,3d002bca51069e01,f753697c1c03772b,191ecaed66eea3b1,659fe9cae59dbd88,4a399c417a239bc8,59b1ba494f18c894,d9fcb8a4425fc59b'
 }
 if ($FsrPath) { $settings['LARP_FSR_PATH'] = $FsrPath }
+if ($Display) { $settings['LARP_DISPLAY_MODE'] = $Display }
+if ($Resolution) { $settings['LARP_RESOLUTION'] = $Resolution }
+if ($SkipIntro) { $settings['LARP_SKIP_INTRO'] = '1' }
+if ($Perf) { $settings['LARP_PERF_OVERLAY'] = '1' }
 foreach ($k in $settings.Keys) { Set-Item "env:$k" $settings[$k]; "$k=$($settings[$k])" }
 
+if ($LogFile) {
+    # Started by the launcher: the log goes to a file, and larp's exit code is passed on.
+    $run = Start-Process -FilePath $Larp -ArgumentList @('run', "`"$Game`"", '--execute', '--console', $Console) -WorkingDirectory (Split-Path $Larp) -RedirectStandardError $LogFile -RedirectStandardOutput "$LogFile.out" -PassThru
+    $null = $run.Handle; $run.WaitForExit(); exit $run.ExitCode
+}
 & $Larp run $Game --execute --console $Console
 exit $LASTEXITCODE
